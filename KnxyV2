@@ -1793,12 +1793,15 @@ espTab:Paragraph({
 -- Ring picking no longer hard-codes Lobby:GetChildren()[3] (that turned out to
 -- be the 4v4 ring). Every ring is scanned, pads are matched per ring, and the
 -- target is the free pad on the opposite side of whoever is already waiting.
+-- The target is sticky for 20s and the walk slides the root when MoveTo stalls,
+-- which is what made it wander off before.
 local autoQueue = false
 local queueStay = 5
 local queueGen = 0
 local queueMode = "Auto"
 local queueStatus = "off"
 local queueClipSaved = {}
+local queueTarget = nil
 
 local QUEUE_POLL = 0.25
 local CLUSTER_DIST = 4
@@ -2019,20 +2022,32 @@ local function padTakenByOther(pad)
 	return false
 end
 
+-- pads that actually belong to this ring; the lobby-wide fallback used to
+-- pull in stands from the next ring, which sent the walk off sideways
 local function padsOf(ring)
 	local pads = collectPads(ring)
-	if #pads >= 2 then return pads end
+	local info = ringInfo(ring)
+
+	local function near(pad)
+		if not info then return true end
+		local p = pad.pos
+		return math.abs(p.X - info.center.X) <= info.size.X * 0.5 + 18
+			and math.abs(p.Z - info.center.Z) <= info.size.Z * 0.5 + 18
+			and math.abs(p.Y - info.center.Y) <= info.size.Y * 0.5 + 18
+	end
+
+	if #pads >= 2 then
+		local kept = {}
+		for _, pad in ipairs(pads) do
+			if near(pad) then table.insert(kept, pad) end
+		end
+		if #kept >= 2 then return kept end
+		return pads
+	end
 
 	-- pads often sit beside the ring model instead of inside it
-	local info = ringInfo(ring)
 	local l = lobbyRoot()
 	if info and l then
-		local near = function(part)
-			local p = part.Position
-			return math.abs(p.Y - info.center.Y) <= info.size.Y * 0.5 + 10
-				and math.abs(p.X - info.center.X) <= info.size.X * 0.5 + 10
-				and math.abs(p.Z - info.center.Z) <= info.size.Z * 0.5 + 10
-		end
 		local beside = collectPads(l, near)
 		if #beside >= 2 then return beside end
 	end
@@ -2069,20 +2084,26 @@ end
 
 -- Auto: prefer the ring where someone is already waiting and a pad is free.
 -- The 4v4 ring used to win by accident; now it only wins when it is the ring
--- that actually has a player standing on it.
+-- that actually has a player standing on it. Rings without pads only count
+-- when nothing better exists, and huge boxes (the lobby floor) are ignored.
 local function chooseRing()
-	local states = {}
+	local withPads, withoutPads = {}, {}
 	for _, ring in ipairs(ringCandidates()) do
 		local st = ringState(ring)
-		if #st.pads >= 2 or st.info then table.insert(states, st) end
+		if #st.pads >= 2 then
+			table.insert(withPads, st)
+		elseif st.info and st.info.size.X <= 300 and st.info.size.Z <= 300 then
+			table.insert(withoutPads, st)
+		end
 	end
-	if #states == 0 then return nil end
 
-	local pool = states
+	local pool = (#withPads > 0) and withPads or withoutPads
+	if #pool == 0 then return nil end
+
 	if queueMode ~= "Auto" then
 		local want = queueMode:lower()
 		local filtered = {}
-		for _, st in ipairs(states) do
+		for _, st in ipairs(pool) do
 			if st.mode == want then table.insert(filtered, st) end
 		end
 		if #filtered > 0 then pool = filtered end
@@ -2206,10 +2227,33 @@ local function playersInRing(info)
 	return out
 end
 
+local function flatDist(a, b)
+	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
+end
+
+-- nudge the root straight at the point, keeping its rotation; only used when
+-- MoveTo makes no progress (noclip is on for the walk, so this always arrives)
+local function slideTo(hrp, pos, maxStep)
+	local d = Vector3.new(pos.X - hrp.Position.X, 0, pos.Z - hrp.Position.Z)
+	local dist = d.Magnitude
+	if dist < 0.05 then return end
+	local step = math.min(maxStep, dist)
+	local rot = hrp.CFrame - hrp.CFrame.Position
+	hrp.CFrame = CFrame.new(hrp.Position + d.Unit * step) * rot
+end
+
+local function targetUsable(t)
+	if not t or not t.pad then return false end
+	if not t.pad.part or not t.pad.part.Parent then return false end
+	if os.clock() - t.at > 20 then return false end
+	if padTakenByOther(t.pad) then return false end
+	return true
+end
+
 local function walkTo(target, timeout, isTaken)
 	local t0 = os.clock()
 	local nextRepath = 0
-	local lastPos, lastMove = nil, os.clock()
+	local lastPos, stuckSince = nil, nil
 
 	queueNoclipOn()
 
@@ -2219,6 +2263,7 @@ local function walkTo(target, timeout, isTaken)
 			local h = char and char:FindFirstChildOfClass("Humanoid")
 			local r = char and char:FindFirstChild("HumanoidRootPart")
 			if h and r then
+				pcall(function() slideTo(r, target, 6) end)
 				h:MoveTo(Vector3.new(target.X, r.Position.Y, target.Z))
 			end
 		end
@@ -2233,22 +2278,25 @@ local function walkTo(target, timeout, isTaken)
 		local r = c and c:FindFirstChild("HumanoidRootPart")
 		if not (h and r) or h.Health <= 0 then return finish(false) end
 
-		local dest = Vector3.new(target.X, r.Position.Y, target.Z)
-		if (dest - r.Position).Magnitude <= 2.5 then return finish(true) end
+		local flat = Vector3.new(target.X, r.Position.Y, target.Z)
+		if flatDist(r.Position, flat) <= 2 then
+			return finish(true)
+		end
 
 		if os.clock() >= nextRepath then
-			h:MoveTo(dest)
+			h:MoveTo(flat)
 			nextRepath = os.clock() + 0.2
 		end
 
-		-- hop over anything we get stuck on
-		if lastPos and (lastPos - r.Position).Magnitude < 0.5 then
-			if os.clock() - lastMove > 0.9 then
-				pcall(function() h.Jump = true end)
-				lastMove = os.clock()
-			end
+		-- watchdog: no progress? hop once, then slide through whatever blocks us
+		if lastPos and flatDist(lastPos, r.Position) < 0.3 then
+			stuckSince = stuckSince or os.clock()
+			local stuck = os.clock() - stuckSince
+			if stuck > 0.7 then pcall(function() h.Jump = true end) end
+			if stuck > 1.2 then pcall(function() slideTo(r, flat, 1.1) end) end
 		else
-			lastPos, lastMove = r.Position, os.clock()
+			stuckSince = nil
+			lastPos = r.Position
 		end
 
 		if isTaken and isTaken() then
@@ -2256,7 +2304,7 @@ local function walkTo(target, timeout, isTaken)
 			return finish(false)
 		end
 
-		task.wait(0.1)
+		task.wait(0.08)
 	end
 
 	return finish(false)
@@ -2264,12 +2312,14 @@ end
 
 local function queueTick()
 	if matchLive() then
+		queueTarget = nil
 		queueStatus = "in a match"
 		return 1
 	end
 
 	local st = chooseRing()
 	if not st then
+		queueTarget = nil
 		queueStatus = "no ring found"
 		return 1.5
 	end
@@ -2280,13 +2330,17 @@ local function queueTick()
 	if #pads >= 2 then
 		for _, pad in ipairs(pads) do
 			if onPad(plr, pad) then
+				queueTarget = nil
 				queueStatus = "standing on " .. label
 				return 1
 			end
 		end
 
+		-- sticky target: don't re-pick every tick or it walks back and forth
 		local target, why
-		if #st.occupied > 0 and #st.free > 0 then
+		if targetUsable(queueTarget) then
+			target, why = queueTarget.pad, queueTarget.why
+		elseif #st.occupied > 0 and #st.free > 0 then
 			target = oppositePad(pads, st.occupied)
 			why = "the opposite pad in " .. label
 		elseif #st.free > 0 then
@@ -2295,12 +2349,19 @@ local function queueTick()
 		end
 
 		if not target then
+			queueTarget = nil
 			queueStatus = label .. " is full — waiting"
 			return QUEUE_POLL
 		end
 
-		queueStatus = "walking to " .. why
+		if not queueTarget or queueTarget.pad ~= target then
+			queueTarget = { ring = ring, pad = target, why = why, at = os.clock() }
+			qlog("target " .. tostring(target.part and target.part.Name) .. " in " .. ring.Name)
+		end
+
+		queueStatus = "walking to " .. (why or "the pad")
 		if walkTo(target.pos, 12, function() return padTakenByOther(target) end) then
+			queueTarget = nil
 			queueStatus = "queued in " .. label .. " — staying " .. queueStay .. "s"
 			task.wait(queueStay)
 			return 1
@@ -2323,7 +2384,6 @@ local function queueTick()
 
 	local o = inside[1]
 	local targetPos = Vector3.new(info.center.X * 2 - o.X, o.Y, info.center.Z * 2 - o.Z)
-
 	queueStatus = "walking to the opposite side of " .. label
 	if walkTo(targetPos, 12) then
 		queueStatus = "queued — staying " .. queueStay .. "s"
@@ -2360,6 +2420,7 @@ queueTab:Toggle({
 	Value = false,
 	Callback = function(v)
 		autoQueue = v
+		queueTarget = nil
 		if v then
 			startAutoQueue()
 		else
@@ -2378,6 +2439,7 @@ queueTab:Dropdown({
 	Values = { "Auto", "1v1", "2v2", "3v3", "4v4" },
 	Callback = function(v)
 		queueMode = v
+		queueTarget = nil
 		qlog("ring set to " .. tostring(v))
 	end,
 })
@@ -2396,6 +2458,7 @@ queueTab:Button({
 		if autoQueue then return end
 		task.spawn(function()
 			autoQueue = true
+			queueTarget = nil
 			local ok, waitTime = pcall(queueTick)
 			if not ok then queueStatus = "error: " .. tostring(waitTime) end
 			autoQueue = false

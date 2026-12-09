@@ -1790,21 +1790,22 @@ espTab:Paragraph({
 })
 
 -- ===== AUTO QUEUE =====
--- Ring picking no longer hard-codes Lobby:GetChildren()[3] (that turned out to
--- be the 4v4 ring). Every ring is scanned, pads are matched per ring, and the
--- target is the free pad on the opposite side of whoever is already waiting.
--- The target is sticky for 20s and the walk slides the root when MoveTo stalls,
--- which is what made it wander off before.
+-- Opponent-driven: find the pad another player is standing on and walk to the
+-- partner pad on the far side of it. Ring models are only used as a hint for
+-- the mode dropdown, so a missing/renamed ring can't stop the walk any more.
+-- Movement is done by stepping the root straight at the pad (noclip is on for
+-- the walk), because Humanoid:MoveTo was stalling in the lobby.
 local autoQueue = false
 local queueStay = 5
 local queueGen = 0
 local queueMode = "Auto"
 local queueStatus = "off"
 local queueClipSaved = {}
-local queueTarget = nil
 
 local QUEUE_POLL = 0.25
 local CLUSTER_DIST = 4
+local PAD_REFRESH = 2
+local WALK_SPEED = 26
 local RING_MODES = { "1v1", "2v2", "3v3", "4v4" }
 
 local function qlog(...)
@@ -1844,6 +1845,15 @@ local function queueNoclipOff()
 	queueClipSaved = {}
 end
 
+local function myPos()
+	local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	return r and r.Position or nil
+end
+
+local function flatDist(a, b)
+	return math.sqrt((a.X - b.X) ^ 2 + (a.Z - b.Z) ^ 2)
+end
+
 local function lobbyRoot()
 	return Workspace:FindFirstChild("Lobby")
 end
@@ -1855,11 +1865,6 @@ local function duelRingGroup()
 	return Workspace:FindFirstChild("DuelRingsGroup", true)
 end
 
-local function myPos()
-	local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-	return r and r.Position or nil
-end
-
 local function ringModeOf(ring)
 	local n = ring.Name:lower()
 	for _, k in ipairs(RING_MODES) do
@@ -1868,8 +1873,6 @@ local function ringModeOf(ring)
 	return nil
 end
 
--- every ring we can see: DuelRingsGroup children, the lobby's own children,
--- and anything under the lobby whose name says "ring".
 local function ringCandidates()
 	local out, seen = {}, {}
 	local function add(r)
@@ -1897,23 +1900,9 @@ local function ringCandidates()
 			if d:IsA("Model") or d:IsA("Folder") then add(d) end
 		end
 	end
-
-	-- wrapper folder vs the model inside it: keep the innermost one
-	local keep = {}
-	for _, r in ipairs(out) do
-		local hasChild = false
-		for _, o in ipairs(out) do
-			if o ~= r and o:IsDescendantOf(r) then
-				hasChild = true
-				break
-			end
-		end
-		if not hasChild then table.insert(keep, r) end
-	end
-	return keep
+	return out
 end
 
--- bounding box of the ring, whatever it is (Model / part / folder)
 local function ringInfo(ring)
 	if not ring then return nil end
 	local ok, cf, size = pcall(function() return ring:GetBoundingBox() end)
@@ -1927,10 +1916,31 @@ local function ringInfo(ring)
 	return nil
 end
 
--- pads: name matches first, then flat parts, clustered so a pad built from
--- several parts counts once. Big floor plates are skipped.
+local function nearestRingInfo(pos)
+	if not pos then return nil end
+	local best, bestD = nil, math.huge
+	for _, ring in ipairs(ringCandidates()) do
+		local info = ringInfo(ring)
+		if info and info.size.X <= 300 and info.size.Z <= 300 then
+			local d = (info.center - pos).Magnitude
+			if d < bestD then best, bestD = info, d end
+		end
+	end
+	return best
+end
+
+-- pads: parts whose name says pad/stand/..., else flat plates. Scanned across
+-- the workspace every couple of seconds and clustered, so it works even when
+-- the rings are not where we expect them.
 local PAD_HINTS = { "pad", "stand", "queue", "spot", "wait", "circle" }
-local PAD_MAX = 24
+
+local function namedPad(part)
+	local n = part.Name:lower()
+	for _, k in ipairs(PAD_HINTS) do
+		if n:find(k, 1, true) then return true end
+	end
+	return false
+end
 
 local function cluster(list)
 	local out = {}
@@ -1951,446 +1961,300 @@ local function cluster(list)
 	return out
 end
 
-local function collectPads(root, filter)
-	if not root then return {} end
-	local named, flat = {}, {}
+local padCache = {}
+local padCacheAt = 0
 
-	for _, d in ipairs(root:GetDescendants()) do
-		if d:IsA("BasePart") and (not filter or filter(d)) then
+local function rebuildPadCache()
+	local named, flat = {}, {}
+	local me = myPos()
+	local myY = me and me.Y or 0
+
+	for _, d in ipairs(Workspace:GetDescendants()) do
+		if d:IsA("BasePart") then
 			local s = d.Size
-			if s.X <= PAD_MAX and s.Z <= PAD_MAX then
-				local n = d.Name:lower()
-				for _, k in ipairs(PAD_HINTS) do
-					if n:find(k) then
-						table.insert(named, { part = d, pos = d.Position })
-						break
-					end
+			if s.X >= 3 and s.Z >= 3 and s.X <= 30 and s.Z <= 30 and s.Y <= 6 then
+				if namedPad(d) then
+					table.insert(named, { part = d, pos = d.Position })
+				elseif s.Y <= 2.5 and d.Transparency < 0.95
+					and math.abs(d.Position.Y - myY) <= 25 then
+					table.insert(flat, { part = d, pos = d.Position })
 				end
 			end
 		end
 	end
 
-	local namedClusters = cluster(named)
-	if #namedClusters >= 2 then return namedClusters end
-
-	for _, d in ipairs(root:GetDescendants()) do
-		if d:IsA("BasePart") and (not filter or filter(d)) then
-			local s = d.Size
-			if s.Y <= 2.5 and s.X >= 4 and s.Z >= 4
-				and s.X <= PAD_MAX and s.Z <= PAD_MAX
-				and d.Transparency < 0.95 then
-				table.insert(flat, { part = d, pos = d.Position })
+	if #named < 2 and #flat > 0 then
+		-- flat fallback: keep plates that sit inside/near a ring, otherwise the
+		-- map floor would hand back random tiles
+		local rings = {}
+		for _, r in ipairs(ringCandidates()) do
+			local info = ringInfo(r)
+			if info and info.size.X <= 300 and info.size.Z <= 300 then
+				table.insert(rings, info)
 			end
 		end
-	end
-
-	local flatClusters = cluster(flat)
-	if #flatClusters <= 2 then return flatClusters end
-
-	-- keep the two stands farthest apart
-	local bestA, bestB, bestD = 1, 2, -1
-	for i = 1, #flatClusters do
-		for j = i + 1, #flatClusters do
-			local d = (flatClusters[i].pos - flatClusters[j].pos).Magnitude
-			if d > bestD then bestA, bestB, bestD = i, j, d end
+		if #rings > 0 then
+			local nearRing = {}
+			for _, pad in ipairs(flat) do
+				for _, info in ipairs(rings) do
+					if (pad.pos - info.center).Magnitude <= math.max(info.size.X, info.size.Z) * 0.5 + 20 then
+						table.insert(nearRing, pad)
+						break
+					end
+				end
+			end
+			if #nearRing >= 2 then flat = nearRing end
 		end
 	end
-	return { flatClusters[bestA], flatClusters[bestB] }
+
+	-- named pads win; flat plates are only the fallback
+	local list = (#named >= 2) and cluster(named) or cluster(flat)
+	padCache = list
+	qlog(("pad cache: %d named, %d flat -> %d pads"):format(#named, #flat, #list))
 end
 
--- radius proportional to the pad, tight enough that standing next to it does
--- not count as being on it
+local function padsOnMap()
+	if os.clock() - padCacheAt >= PAD_REFRESH then
+		padCacheAt = os.clock()
+		pcall(rebuildPadCache)
+	end
+	return padCache
+end
+
 local function padRadius(pad)
-	local s = pad.part.Size
-	return math.max(4, math.max(s.X, s.Z) * 0.5)
+	local s = pad.part and pad.part.Size or Vector3.new(8, 1, 8)
+	return math.max(4, math.max(s.X, s.Z) * 0.55)
 end
 
-local function onPad(p, pad)
+local function standingOn(pad, p)
 	local c = p.Character
 	local h = c and c:FindFirstChildOfClass("Humanoid")
 	local r = c and c:FindFirstChild("HumanoidRootPart")
 	if not (h and r and h.Health > 0) then return false end
-	if math.abs(r.Position.Y - pad.pos.Y) > 10 then return false end
-	local flat = Vector3.new(r.Position.X, pad.pos.Y, r.Position.Z)
-	return (flat - pad.pos).Magnitude <= padRadius(pad)
+	if math.abs(r.Position.Y - pad.pos.Y) > 8 then return false end
+	return flatDist(r.Position, pad.pos) <= padRadius(pad)
 end
 
 local function padTakenByOther(pad)
 	for _, p in ipairs(Players:GetPlayers()) do
-		if p ~= plr and onPad(p, pad) then return true end
+		if p ~= plr and standingOn(pad, p) then return true end
 	end
 	return false
 end
 
--- pads that actually belong to this ring; the lobby-wide fallback used to
--- pull in stands from the next ring, which sent the walk off sideways
-local function padsOf(ring)
-	local pads = collectPads(ring)
-	local info = ringInfo(ring)
-
-	local function near(pad)
-		if not info then return true end
-		local p = pad.pos
-		return math.abs(p.X - info.center.X) <= info.size.X * 0.5 + 18
-			and math.abs(p.Z - info.center.Z) <= info.size.Z * 0.5 + 18
-			and math.abs(p.Y - info.center.Y) <= info.size.Y * 0.5 + 18
-	end
-
-	if #pads >= 2 then
-		local kept = {}
-		for _, pad in ipairs(pads) do
-			if near(pad) then table.insert(kept, pad) end
-		end
-		if #kept >= 2 then return kept end
-		return pads
-	end
-
-	-- pads often sit beside the ring model instead of inside it
-	local l = lobbyRoot()
-	if info and l then
-		local beside = collectPads(l, near)
-		if #beside >= 2 then return beside end
-	end
-	return pads
-end
-
--- pads + who is standing on them, per ring
-local function ringState(ring)
-	local st = {
-		ring = ring,
-		pads = padsOf(ring),
-		occupied = {},
-		free = {},
-		info = ringInfo(ring),
-		mode = ringModeOf(ring),
-	}
-	for _, pad in ipairs(st.pads) do
-		if padTakenByOther(pad) then
-			table.insert(st.occupied, pad)
-		else
-			table.insert(st.free, pad)
-		end
-	end
-	return st
-end
-
-local function ringDistance(st)
-	local me = myPos()
-	if not me then return math.huge end
-	local ref = st.info and st.info.center or (st.pads[1] and st.pads[1].pos)
-	if not ref then return math.huge end
-	return (ref - me).Magnitude
-end
-
--- Auto: prefer the ring where someone is already waiting and a pad is free.
--- The 4v4 ring used to win by accident; now it only wins when it is the ring
--- that actually has a player standing on it. Rings without pads only count
--- when nothing better exists, and huge boxes (the lobby floor) are ignored.
-local function chooseRing()
-	local withPads, withoutPads = {}, {}
-	for _, ring in ipairs(ringCandidates()) do
-		local st = ringState(ring)
-		if #st.pads >= 2 then
-			table.insert(withPads, st)
-		elseif st.info and st.info.size.X <= 300 and st.info.size.Z <= 300 then
-			table.insert(withoutPads, st)
-		end
-	end
-
-	local pool = (#withPads > 0) and withPads or withoutPads
-	if #pool == 0 then return nil end
-
-	if queueMode ~= "Auto" then
-		local want = queueMode:lower()
-		local filtered = {}
-		for _, st in ipairs(pool) do
-			if st.mode == want then table.insert(filtered, st) end
-		end
-		if #filtered > 0 then pool = filtered end
-	end
-
-	local best, bestScore = nil, -math.huge
-	for _, st in ipairs(pool) do
-		local score = 0
-		if #st.occupied > 0 then score += 100 end           -- duel waiting here
-		if #st.occupied > 0 and #st.free > 0 then score += 50 end
-		if st.mode == "1v1" then score += 10 end            -- idle default
-		score -= math.min(ringDistance(st) / 100, 20)       -- stay local
-		if score > bestScore then best, bestScore = st, score end
-	end
-	return best
-end
-
-local function padsCenter(pads)
-	local sum = Vector3.new()
-	for _, p in ipairs(pads) do sum += p.pos end
-	return sum / math.max(#pads, 1)
-end
-
--- pads are usually lined up on one axis; use whichever axis they spread on
-local function padAxis(pads)
-	local minX, maxX, minZ, maxZ = math.huge, -math.huge, math.huge, -math.huge
+-- the pad someone is standing on, and who it is
+local function enemyOnPad(pads)
+	local best, bestD = nil, math.huge
 	for _, pad in ipairs(pads) do
-		minX = math.min(minX, pad.pos.X)
-		maxX = math.max(maxX, pad.pos.X)
-		minZ = math.min(minZ, pad.pos.Z)
-		maxZ = math.max(maxZ, pad.pos.Z)
-	end
-	return (maxX - minX) >= (maxZ - minZ) and "X" or "Z"
-end
-
-local function axisCoord(pos, axis)
-	return axis == "X" and pos.X or pos.Z
-end
-
-local function farthestFree(pads, occupied)
-	local best, bestD = nil, -1
-	for _, pad in ipairs(pads) do
-		local taken = false
-		for _, o in ipairs(occupied) do
-			if o == pad then taken = true break end
-		end
-		if not taken then
-			local d = 0
-			for _, o in ipairs(occupied) do d += (pad.pos - o.pos).Magnitude end
-			if d > bestD then best, bestD = pad, d end
-		end
-	end
-	return best
-end
-
--- free pad on the opposite side of whoever is standing: Right pad taken -> Left pad
-local function oppositePad(pads, occupied)
-	if #occupied == 0 or #pads < 2 then return nil end
-
-	local axis = padAxis(pads)
-	local center = padsCenter(pads)
-	local c = axisCoord(center, axis)
-
-	local side = 0
-	for _, o in ipairs(occupied) do
-		side += (axisCoord(o.pos, axis) >= c) and 1 or -1
-	end
-	side = (side >= 0) and 1 or -1
-
-	local best, bestD = nil, -1
-	for _, pad in ipairs(pads) do
-		local taken = false
-		for _, o in ipairs(occupied) do
-			if o == pad then taken = true break end
-		end
-		if not taken then
-			local padSide = (axisCoord(pad.pos, axis) >= c) and 1 or -1
-			if padSide ~= side then
-				local d = 0
-				for _, o in ipairs(occupied) do d += (pad.pos - o.pos).Magnitude end
-				if d > bestD then best, bestD = pad, d end
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= plr and standingOn(pad, p) then
+				local r = p.Character.HumanoidRootPart.Position
+				local d = (pad.pos - r).Magnitude
+				if d < bestD then
+					best, bestD = { pad = pad, enemy = p, enemyPos = r }, d
+				end
 			end
 		end
 	end
-	return best or farthestFree(pads, occupied)
+	return best
 end
 
-local function nearestPad(pads, pos)
-	if not pos then return pads[1] end
+-- pure: of the candidate pads, the one closest to 45 studs of the enemy's pad
+-- but farthest from the enemy himself (i.e. the other side)
+local function pickOpposite(cands, enemyPos, basePos)
+	local best, bestD = nil, -1
+	for _, pad in ipairs(cands) do
+		local dBase = (pad.pos - basePos).Magnitude
+		local dEnemy = (pad.pos - enemyPos).Magnitude
+		if dBase >= 5 and dBase <= 70 and dEnemy >= 6 then
+			if dEnemy > bestD then best, bestD = pad, dEnemy end
+		end
+	end
+	return best
+end
+
+local function nearestPad(list, pos)
+	if not pos then return list[1] end
 	local best, bestD = nil, math.huge
-	for _, pad in ipairs(pads) do
+	for _, pad in ipairs(list) do
 		local d = (pad.pos - pos).Magnitude
 		if d < bestD then best, bestD = pad, d end
 	end
 	return best
 end
 
--- players standing inside the ring (fallback when pads are not detectable)
-local function playersInRing(info)
-	local out = {}
-	if not info then return out end
-	local hx = info.size.X * 0.5 + 8
-	local hz = info.size.Z * 0.5 + 8
-	local hy = info.size.Y * 0.5 + 12
+local function filterMode(pads)
+	if queueMode == "Auto" then return pads end
 
+	local want = queueMode:lower()
+	local info = nil
+	for _, ring in ipairs(ringCandidates()) do
+		if ringModeOf(ring) == want then
+			info = ringInfo(ring)
+			if info then break end
+		end
+	end
+	if not info then return pads end
+
+	local kept = {}
+	local reach = math.max(info.size.X, info.size.Z) * 0.5 + 30
+	for _, pad in ipairs(pads) do
+		if (pad.pos - info.center).Magnitude <= reach then table.insert(kept, pad) end
+	end
+	return (#kept >= 2) and kept or pads
+end
+
+-- step the root straight at the pad; no MoveTo, so it cannot stall or wander
+local function walkToPad(target, timeout)
+	local t0 = os.clock()
+	local arrived = false
+	local wantY = target.pos.Y + 2.5
+
+	queueNoclipOn()
+
+	while ALIVE and autoQueue and os.clock() - t0 < timeout do
+		local c = plr.Character
+		local h = c and c:FindFirstChildOfClass("Humanoid")
+		local r = c and c:FindFirstChild("HumanoidRootPart")
+		if not (h and r) or h.Health <= 0 then break end
+
+		local dx = target.pos.X - r.Position.X
+		local dz = target.pos.Z - r.Position.Z
+		local d = math.sqrt(dx * dx + dz * dz)
+		if d <= 2 then
+			arrived = true
+			break
+		end
+
+		local step = math.min(d, WALK_SPEED * 0.03)
+		local nx = r.Position.X + (dx / d) * step
+		local nz = r.Position.Z + (dz / d) * step
+
+		local ny = r.Position.Y
+		local dy = wantY - ny
+		if math.abs(dy) > 3 then
+			ny = ny + math.clamp(dy, -0.8, 0.8)
+		end
+
+		local rot = r.CFrame - r.CFrame.Position
+		r.CFrame = CFrame.new(Vector3.new(nx, ny, nz)) * rot
+
+		task.wait(0.03)
+	end
+
+	queueNoclipOff()
+
+	if arrived then
+		pcall(function()
+			local h = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+			if h then
+				h:MoveTo(Vector3.new(target.pos.X, target.pos.Y + 2.5, target.pos.Z))
+			end
+		end)
+	end
+
+	return arrived
+end
+
+-- anyone waiting in the lobby (not in a match), nearest to me
+local function lobbyPlayer()
+	local me = myPos()
+	local best, bestD = nil, math.huge
 	for _, p in ipairs(Players:GetPlayers()) do
 		if p ~= plr then
 			local c = p.Character
 			local h = c and c:FindFirstChildOfClass("Humanoid")
 			local r = c and c:FindFirstChild("HumanoidRootPart")
 			if h and r and h.Health > 0 then
-				local pos = r.Position
-				if math.abs(pos.Y - info.center.Y) <= hy
-					and math.abs(pos.X - info.center.X) <= hx
-					and math.abs(pos.Z - info.center.Z) <= hz then
-					table.insert(out, pos)
+				local m = p:GetAttribute("Match")
+				if m == nil or m == false or m == "" then
+					local d = me and (r.Position - me).Magnitude or 0
+					if d < bestD then
+						best, bestD = { enemy = p, pos = r.Position }, d
+					end
 				end
 			end
 		end
 	end
-	return out
+	return best
 end
 
-local function flatDist(a, b)
-	return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude
-end
-
--- nudge the root straight at the point, keeping its rotation; only used when
--- MoveTo makes no progress (noclip is on for the walk, so this always arrives)
-local function slideTo(hrp, pos, maxStep)
-	local d = Vector3.new(pos.X - hrp.Position.X, 0, pos.Z - hrp.Position.Z)
-	local dist = d.Magnitude
-	if dist < 0.05 then return end
-	local step = math.min(maxStep, dist)
-	local rot = hrp.CFrame - hrp.CFrame.Position
-	hrp.CFrame = CFrame.new(hrp.Position + d.Unit * step) * rot
-end
-
-local function targetUsable(t)
-	if not t or not t.pad then return false end
-	if not t.pad.part or not t.pad.part.Parent then return false end
-	if os.clock() - t.at > 20 then return false end
-	if padTakenByOther(t.pad) then return false end
-	return true
-end
-
-local function walkTo(target, timeout, isTaken)
-	local t0 = os.clock()
-	local nextRepath = 0
-	local lastPos, stuckSince = nil, nil
-
-	queueNoclipOn()
-
-	local function finish(ok)
-		if ok then
-			local char = plr.Character
-			local h = char and char:FindFirstChildOfClass("Humanoid")
-			local r = char and char:FindFirstChild("HumanoidRootPart")
-			if h and r then
-				pcall(function() slideTo(r, target, 6) end)
-				h:MoveTo(Vector3.new(target.X, r.Position.Y, target.Z))
-			end
-		end
-		-- collision back on as soon as we arrive (or give up)
-		queueNoclipOff()
-		return ok
-	end
-
-	while ALIVE and autoQueue and os.clock() - t0 < timeout do
-		local c = plr.Character
-		local h = c and c:FindFirstChildOfClass("Humanoid")
-		local r = c and c:FindFirstChild("HumanoidRootPart")
-		if not (h and r) or h.Health <= 0 then return finish(false) end
-
-		local flat = Vector3.new(target.X, r.Position.Y, target.Z)
-		if flatDist(r.Position, flat) <= 2 then
-			return finish(true)
-		end
-
-		if os.clock() >= nextRepath then
-			h:MoveTo(flat)
-			nextRepath = os.clock() + 0.2
-		end
-
-		-- watchdog: no progress? hop once, then slide through whatever blocks us
-		if lastPos and flatDist(lastPos, r.Position) < 0.3 then
-			stuckSince = stuckSince or os.clock()
-			local stuck = os.clock() - stuckSince
-			if stuck > 0.7 then pcall(function() h.Jump = true end) end
-			if stuck > 1.2 then pcall(function() slideTo(r, flat, 1.1) end) end
-		else
-			stuckSince = nil
-			lastPos = r.Position
-		end
-
-		if isTaken and isTaken() then
-			stopWalk()
-			return finish(false)
-		end
-
-		task.wait(0.08)
-	end
-
-	return finish(false)
+-- point on the opposite side of the ring centre from pos
+local function mirrorSpot(pos)
+	local info = nearestRingInfo(pos)
+	if not info then return nil end
+	local dir = pos - info.center
+	if dir.Magnitude < 1 then dir = Vector3.new(1, 0, 0) end
+	return info.center - dir.Unit * math.max(10, dir.Magnitude)
 end
 
 local function queueTick()
 	if matchLive() then
-		queueTarget = nil
 		queueStatus = "in a match"
 		return 1
 	end
 
-	local st = chooseRing()
-	if not st then
-		queueTarget = nil
-		queueStatus = "no ring found"
-		return 1.5
-	end
+	local pads = filterMode(padsOnMap())
 
-	local ring, pads, info = st.ring, st.pads, st.info
-	local label = st.mode or ring.Name
-
-	if #pads >= 2 then
-		for _, pad in ipairs(pads) do
-			if onPad(plr, pad) then
-				queueTarget = nil
-				queueStatus = "standing on " .. label
-				return 1
-			end
-		end
-
-		-- sticky target: don't re-pick every tick or it walks back and forth
-		local target, why
-		if targetUsable(queueTarget) then
-			target, why = queueTarget.pad, queueTarget.why
-		elseif #st.occupied > 0 and #st.free > 0 then
-			target = oppositePad(pads, st.occupied)
-			why = "the opposite pad in " .. label
-		elseif #st.free > 0 then
-			target = nearestPad(pads, myPos())
-			why = "a free pad in " .. label
-		end
-
-		if not target then
-			queueTarget = nil
-			queueStatus = label .. " is full — waiting"
-			return QUEUE_POLL
-		end
-
-		if not queueTarget or queueTarget.pad ~= target then
-			queueTarget = { ring = ring, pad = target, why = why, at = os.clock() }
-			qlog("target " .. tostring(target.part and target.part.Name) .. " in " .. ring.Name)
-		end
-
-		queueStatus = "walking to " .. (why or "the pad")
-		if walkTo(target.pos, 12, function() return padTakenByOther(target) end) then
-			queueTarget = nil
-			queueStatus = "queued in " .. label .. " — staying " .. queueStay .. "s"
-			task.wait(queueStay)
+	-- already standing on one -> queued
+	for _, pad in ipairs(pads) do
+		if standingOn(pad, plr) then
+			queueStatus = "standing on " .. pad.part.Name
 			return 1
 		end
-		queueStatus = "retrying " .. label
-		return QUEUE_POLL
 	end
 
-	-- no pads at all: mirror whoever is standing inside the ring
-	if not info then
-		queueStatus = "no pads or bounds in " .. label
+	local target, why
+	local taken = enemyOnPad(pads)
+
+	if taken then
+		local partner = pickOpposite(pads, taken.enemyPos, taken.pad.pos)
+		if partner then
+			target = partner
+			why = "the pad opposite " .. taken.enemy.Name
+		else
+			-- pads not detected under them: mirror across the ring centre
+			local spot = mirrorSpot(taken.enemyPos)
+			if spot then
+				target = { part = taken.pad.part, pos = spot }
+				why = "the other side of the ring"
+			end
+		end
+	end
+
+	if not target and #pads > 0 then
+		local free = {}
+		for _, pad in ipairs(pads) do
+			if not padTakenByOther(pad) then table.insert(free, pad) end
+		end
+		target = nearestPad(free, myPos()) or nearestPad(pads, myPos())
+		why = "the nearest free pad"
+	end
+
+	if not target then
+		-- nothing pad-like at all: still walk opposite the other player
+		local other = lobbyPlayer()
+		if other then
+			local spot = mirrorSpot(other.pos)
+			if spot then
+				target = { part = nil, pos = spot }
+				why = "the other side of " .. other.enemy.Name
+			end
+		end
+	end
+
+	if not target then
+		queueStatus = (#pads == 0) and "no pads found" or "no pad to stand on"
 		return 1.5
 	end
 
-	local inside = playersInRing(info)
-	if #inside == 0 then
-		queueStatus = "waiting in " .. label .. " — nobody inside"
-		return QUEUE_POLL
-	end
-
-	local o = inside[1]
-	local targetPos = Vector3.new(info.center.X * 2 - o.X, o.Y, info.center.Z * 2 - o.Z)
-	queueStatus = "walking to the opposite side of " .. label
-	if walkTo(targetPos, 12) then
+	queueStatus = "walking to " .. why
+	if walkToPad(target, 15) then
 		queueStatus = "queued — staying " .. queueStay .. "s"
 		task.wait(queueStay)
 		return 1
 	end
-	queueStatus = "retrying " .. label
+	queueStatus = "retrying"
 	return QUEUE_POLL
 end
 
@@ -2420,7 +2284,6 @@ queueTab:Toggle({
 	Value = false,
 	Callback = function(v)
 		autoQueue = v
-		queueTarget = nil
 		if v then
 			startAutoQueue()
 		else
@@ -2439,7 +2302,6 @@ queueTab:Dropdown({
 	Values = { "Auto", "1v1", "2v2", "3v3", "4v4" },
 	Callback = function(v)
 		queueMode = v
-		queueTarget = nil
 		qlog("ring set to " .. tostring(v))
 	end,
 })
@@ -2458,7 +2320,6 @@ queueTab:Button({
 		if autoQueue then return end
 		task.spawn(function()
 			autoQueue = true
-			queueTarget = nil
 			local ok, waitTime = pcall(queueTick)
 			if not ok then queueStatus = "error: " .. tostring(waitTime) end
 			autoQueue = false
@@ -2469,21 +2330,18 @@ queueTab:Button({
 queueTab:Button({
 	Title = "Show Queue Pads Found",
 	Callback = function()
-		local cands = ringCandidates()
-		if #cands == 0 then
-			queueStatus = "no rings found"
-			qlog("no rings found (Lobby / DuelRingsGroup)")
+		padCacheAt = 0
+		local pads = padsOnMap()
+		if #pads == 0 then
+			queueStatus = "no pads found"
+			qlog("no pad-like parts in Workspace")
 			return
 		end
 		local lines = {}
-		for _, ring in ipairs(cands) do
-			local st = ringState(ring)
-			local names = {}
-			for _, p in ipairs(st.pads) do table.insert(names, p.part.Name) end
-			table.insert(lines, ("%s [%s] pads=%d occ=%d free=%d [%s]"):format(
-				ring.Name,
-				st.info and ("%.0fx%.0fx%.0f"):format(st.info.size.X, st.info.size.Y, st.info.size.Z) or "no bbox",
-				#st.pads, #st.occupied, #st.free, table.concat(names, ", ")
+		for i, pad in ipairs(pads) do
+			local s = pad.part and pad.part.Size or Vector3.new()
+			table.insert(lines, ("%d: %s %s size %.0fx%.0f"):format(
+				i, pad.part and pad.part.Name or "?", tostring(pad.pos), s.X, s.Z
 			))
 		end
 		queueStatus = lines[1]

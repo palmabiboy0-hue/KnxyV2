@@ -13,7 +13,6 @@ getgenv().mvsd_loaded = nil
 
 local function loadWindUI()
 	local urls = {
-		-- FIX: release build first (raw source path is unreliable / often 404s)
 		"https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
 		"https://raw.githubusercontent.com/Footagesus/WindUI/main/source/main.lua",
 	}
@@ -70,7 +69,6 @@ local UIS = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local plr = Players.LocalPlayer
 
--- generation guard: lets a re-exec kill every loop/signal from the old run
 local ALIVE = true
 local CONNS = {}
 local function track(conn)
@@ -83,17 +81,15 @@ local autoEquipEnabled = true
 local autoShot = false
 local wallCheck = true
 local shotTeamCheck = true
-local waitRoundStart = true -- MVSD freezes you ~5s before the duel is live
+local waitRoundStart = true
 local killAura = false
 local AURA_RANGE = 60
 local BALAS_POR_ENEMIGO = 1
 
--- Auto Kill is ONE toggle. Shot pacing is read from the round you are in,
--- so it always fits the match and there is nothing to pick by hand.
-local KILL_DELAYS = { [1] = 0, [2] = 0.1, [3] = 0.2, [4] = 0.35 }
-local DEFAULT_KILL_DELAY = 0.1
+-- shot pacing per match size
+local KILL_DELAYS = { [1] = 0.05, [2] = 0.05, [3] = 0.09, [4] = 0.21 }
+local DEFAULT_KILL_DELAY = 0.05
 
--- "1v1" / "2v2" / "Match: 3v3" / "4" -> 1..4. Anything unusable returns nil.
 local function matchSize(raw)
 	if raw == nil or raw == false then return nil end
 	local s = tostring(raw)
@@ -106,8 +102,6 @@ local function matchSize(raw)
 	return nil
 end
 
--- Fallback when the Match attribute isn't a readable size: count the players
--- sharing my Match (1 enemy = 1v1, 2 = 2v2, ...).
 local function enemiesInMatch()
 	local m = plr:GetAttribute("Match")
 	if m == nil or m == false or m == "" then return nil end
@@ -124,7 +118,6 @@ local function killDelay()
 	return KILL_DELAYS[math.clamp(size, 1, 4)] or DEFAULT_KILL_DELAY
 end
 
--- Auto Shot is independent from Auto Kill and paces itself.
 local autoShotDelay = 0.1
 
 local killKeyEnabled = false
@@ -149,11 +142,6 @@ local infJump = false
 local noclip = false
 local noclipSaved = {}
 
-local gunNoCooldown = false
-local knifeNoCooldown = false
-local dashNoCooldown = false
-
--- FIX: remember the real lighting so turning Fullbright off restores it
 local fbOriginal = {
 	Brightness = Lighting.Brightness,
 	ClockTime = Lighting.ClockTime,
@@ -180,8 +168,6 @@ local function applyFullbright(on)
 end
 applyFullbright(true)
 
--- FIX: noclip used to switch parts off and never switch them back on,
--- so turning Noclip off left the character falling through the floor.
 local function applyNoclip()
 	local c = plr.Character
 	if not c then return end
@@ -216,7 +202,6 @@ local espTeamCheck = true
 local espMatchCheck = true
 local inMatch = false
 
--- FIX: WaitForChild without a timeout can hang the whole script forever
 local Trading = RS:FindFirstChild("Trading") or RS:WaitForChild("Trading", 10)
 local SendRemote = Trading and Trading:WaitForChild("SendRequest", 10)
 local AcceptRemote = Trading and Trading:WaitForChild("AcceptRequest", 10)
@@ -418,7 +403,7 @@ local function getRemote()
 	return r:FindFirstChild("ShootGun")
 end
 
--- ===== AUTO EQUIP (rewritten) =====
+-- ===== AUTO EQUIP =====
 local GUN_NAME_HINTS = { "gun", "pistol", "smg", "rifle", "shotgun", "sniper", "revolver", "uzi", "deagle", "dmr", "lmg" }
 
 local function isGunTool(t)
@@ -449,8 +434,6 @@ local function findGunInBackpack()
 	return nil
 end
 
--- Waits for the backpack to replicate, equips, verifies the tool actually
--- moved into the character, and retries. Returns the held Tool or nil.
 local function autoEquipGun(timeout)
 	timeout = timeout or 2
 
@@ -461,7 +444,6 @@ local function autoEquipGun(timeout)
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	if not (char and hum and hum.Health > 0) then return nil end
 
-	-- wait until a gun tool actually exists in the backpack
 	local t0 = os.clock()
 	local tool
 	repeat
@@ -478,7 +460,6 @@ local function autoEquipGun(timeout)
 	for _ = 1, 3 do
 		pcall(function() hum:EquipTool(tool) end)
 
-		-- verify: tool must end up parented to the character
 		local w = os.clock()
 		repeat
 			held = getHeldGun()
@@ -487,7 +468,6 @@ local function autoEquipGun(timeout)
 			task.wait(0.05)
 		until os.clock() - w >= 0.5
 
-		-- tool may have been consumed/renamed on equip; look again
 		held = getHeldGun()
 		if held then return held end
 		tool = findGunInBackpack() or tool
@@ -496,7 +476,6 @@ local function autoEquipGun(timeout)
 
 	return getHeldGun()
 end
--- ===== END AUTO EQUIP =====
 
 local function getGunCooldown(tool)
 	if not tool then return 0 end
@@ -517,16 +496,12 @@ local function getGunCooldown(tool)
 	return best
 end
 
--- FIX: nil Team (no teams in the game) made everyone look like a teammate,
--- which silently disabled kill / ESP / auto shot. Only real matches count.
 local function isTeammate(p)
 	local a = p and p.Team
 	local b = plr.Team
 	return a ~= nil and b ~= nil and a == b
 end
 
--- MVSD anchors HumanoidRootPart during the pre-round freeze (~5s). Bullets
--- fired then are wasted, so Auto Kill waits for the root to be unanchored.
 local function roundIsLive(root)
 	if not waitRoundStart then return true end
 	return root ~= nil and not root.Anchored
@@ -598,7 +573,6 @@ local function dispararEnemigo(enemigo, rem, gun, origin, delay)
 			totalBalas = totalBalas + 1
 			ultimoKill = ultimoKill + 1
 		end
-		-- pace only the bullets inside a burst; 1v1 mode uses 0
 		if step > 0 then task.wait(step) end
 	end
 end
@@ -617,7 +591,7 @@ local function killAll(maxDist)
 
 	local gun = getHeldGun()
 	if not gun and autoEquipEnabled then
-		gun = autoEquipGun() -- FIX: waits/retries, no fixed delay
+		gun = autoEquipGun()
 	end
 	if not gun then return false end
 
@@ -638,7 +612,6 @@ local function killAll(maxDist)
 	end)
 
 	ultimoKill = 0
-	-- FIX: pacing comes from the live match, so there is no mode to mismatch.
 	local step = killDelay()
 
 	for _, en in ipairs(e) do
@@ -651,12 +624,10 @@ local function killAll(maxDist)
 		local h = en.Character and en.Character:FindFirstChildOfClass("Humanoid")
 		if h and h.Health > 0 then
 			dispararEnemigo(en, rem, gun, origin, step)
-			-- mode pacing: 1v1 = 0, 2v2 = 0.1, 3v3 = 0.2, 4v4 = 0.35
 			if step > 0 then task.wait(step) end
 		end
 	end
 
-	-- FIX: don't count a sweep that never fired (all enemies already dead)
 	if ultimoKill > 0 then
 		kills = kills + 1
 	end
@@ -669,7 +640,6 @@ local function autoShotStep()
 	if not plr:GetAttribute("Match") then return nil end
 
 	local gun = getHeldGun()
-	-- FIX: auto shot used to stall forever if the gun wasn't equipped
 	if not gun and autoEquipEnabled then
 		gun = autoEquipGun(0.5)
 	end
@@ -707,7 +677,7 @@ local function autoShotStep()
 					end
 					rem:FireServer(origin, hp.Position, hp, hp.Position)
 					totalBalas = totalBalas + 1
-					return autoShotDelay -- independent from Auto Kill modes
+					return autoShotDelay
 				end
 			end
 		end
@@ -748,9 +718,6 @@ local function killNearest()
 	end
 end
 
--- FIX: no more "match session" that killed on its own. The old one armed
--- itself on match start regardless of the toggle, so round 1 always wiped the
--- lobby. Now Auto Kill (and Kill Aura) are the only things that fire.
 local function matchLive()
 	local m = plr:GetAttribute("Match")
 	return m ~= nil and m ~= false and m ~= ""
@@ -764,8 +731,6 @@ local function releaseGun()
 	if not autoKill and not killAura then unequipGun() end
 end
 
--- one driver, reads the toggles every tick.
--- Per-mode pacing lives in killAll/dispararEnemigo; the driver loops at once.
 task.spawn(function()
 	while ALIVE do
 		local busy = false
@@ -783,7 +748,6 @@ task.spawn(function()
 	end
 end)
 
--- match start only pre-equips the gun; it never kills by itself
 track(plr:GetAttributeChangedSignal("Match"):Connect(function()
 	if matchLive() then
 		task.spawn(prepGun)
@@ -817,8 +781,6 @@ local function setHitbox(hrp, size, color)
 	end
 end
 
--- FIX: only reset a root part we actually expanded, instead of stomping
--- Size/Transparency/CanCollide on every player who was never touched.
 local function clearHitbox(hrp)
 	if not hrp then return end
 	local b = hrp:FindFirstChild("hit_box")
@@ -897,6 +859,16 @@ local function makeTracer()
 	return line
 end
 
+-- ===== WALLHACK ESP MARKING =====
+local wallBlockedColor = Color3.fromRGB(120, 255, 120)
+local wallEspMark = true
+local wallBlocked = {}
+
+local function espColorFor(p)
+	if wallEspMark and wallBlocked[p] then return wallBlockedColor end
+	return espColor
+end
+
 local function setupEsp(p)
 	local c = p.Character
 	if not c then return end
@@ -920,8 +892,9 @@ local function setupEsp(p)
 			hl.Parent = c
 			obj.highlight = hl
 		end
-		obj.highlight.FillColor = espColor
-		obj.highlight.OutlineColor = espColor
+		local col = espColorFor(p)
+		obj.highlight.FillColor = col
+		obj.highlight.OutlineColor = col
 	elseif obj.highlight then
 		obj.highlight:Destroy()
 		obj.highlight = nil
@@ -970,7 +943,7 @@ local function setupEsp(p)
 		local bb = obj.billboard
 		local nameLabel = bb:FindFirstChild("NameLabel")
 		if nameLabel then
-			nameLabel.TextColor3 = espColor
+			nameLabel.TextColor3 = espColorFor(p)
 			nameLabel.Text = p.Name
 			nameLabel.Visible = espNames
 		end
@@ -1053,7 +1026,7 @@ task.spawn(function()
 								obj.tracer.Position = UDim2.fromOffset(mid.X, mid.Y)
 								obj.tracer.Size = UDim2.fromOffset(dist, 1)
 								obj.tracer.Rotation = math.deg(math.atan2(to.Y - from.Y, to.X - from.X))
-								obj.tracer.BackgroundColor3 = espColor
+								obj.tracer.BackgroundColor3 = espColorFor(p)
 								obj.tracer.Visible = true
 							else
 								obj.tracer.Visible = false
@@ -1129,7 +1102,6 @@ local function handleIncoming(sender)
 	if sender == plr then return end
 
 	if tradeRunning then
-		-- FIX: DeclineTrade needs the sender, otherwise the server can't match it
 		pcall(function()
 			if DeclineRemote then DeclineRemote:FireServer(sender) end
 		end)
@@ -1145,7 +1117,6 @@ local function handleIncoming(sender)
 				AcceptRemote:FireServer(sender)
 			end
 		end)
-		-- FIX: a failed accept used to leave trading locked for 90s
 		if not ok then unlock() end
 	end
 end
@@ -1298,8 +1269,6 @@ local mainTab = Window:Tab({ Title = "Kill All", Icon = "skull" })
 
 mainTab:Section({ Title = "Auto Kill" })
 
--- FIX: one Auto Kill toggle instead of four mode toggles. Pacing follows the
--- round you're actually in, so a mode mismatch can't leave it doing nothing.
 mainTab:Toggle({
 	Title = "Auto Kill",
 	Value = false,
@@ -1315,8 +1284,6 @@ mainTab:Toggle({
 	Callback = function(v) autoEquipEnabled = v end,
 })
 
--- FIX: "Auto Equip Delay" slider removed
-
 mainTab:Toggle({
 	Title = "Wait For Round Start",
 	Value = true,
@@ -1328,7 +1295,6 @@ mainTab:Toggle({
 	Value = false,
 	Callback = function(v)
 		killAura = v
-		-- FIX: driven by the shared kill driver, so no duplicate loop
 		if v then task.spawn(prepGun) else releaseGun() end
 	end,
 })
@@ -1417,7 +1383,6 @@ mainTab:Button({
 	end,
 })
 
--- Auto Shot lives on its own tab: separate toggle, delay and filters.
 local shotTab = Window:Tab({ Title = "Auto Shot", Icon = "crosshair" })
 
 shotTab:Section({ Title = "Auto Shot" })
@@ -1431,7 +1396,6 @@ shotTab:Toggle({
 			shotGen += 1
 			local gen = shotGen
 			task.spawn(function()
-				-- gen guard stops duplicate loops when toggled twice
 				while ALIVE and autoShot and shotGen == gen do
 					local ok, waitTime = pcall(autoShotStep)
 					if not ok or waitTime == nil then
@@ -1573,7 +1537,6 @@ plTab:Toggle({
 		speedOn = v
 		local h = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
 		if v then
-			-- FIX: remember the game's real default instead of hardcoding 16
 			if h then
 				speedOriginal = h.WalkSpeed
 				h.WalkSpeed = walkSpeed
@@ -1789,584 +1752,443 @@ espTab:Paragraph({
 	Desc = "ESP is fully client-side. Team Check hides teammates, Match Check activates ESP automatically when a match starts.",
 })
 
--- ===== AUTO QUEUE =====
--- Opponent-driven: find the pad another player is standing on and walk to the
--- partner pad on the far side of it. Ring models are only used as a hint for
--- the mode dropdown, so a missing/renamed ring can't stop the walk any more.
--- Movement is done by stepping the root straight at the pad (noclip is on for
--- the walk), because Humanoid:MoveTo was stalling in the lobby.
-local autoQueue = false
-local queueStay = 5
-local queueGen = 0
-local queueMode = "Auto"
-local queueStatus = "off"
-local queueClipSaved = {}
+-- ===================== WALLHACK =====================
+local wallShotOn = false
+local wallShotForce = true
+local wallShotOnlyBlocked = true
+local wallShotTeamCheck = true
+local wallShotDraw = true
+local wallShotOrigin = "probe"
+local wallShotHigh = 4
+local wallShotSpread = 2.5
+local wallShotShots = 3
+local wallShotDelay = 0.08
+local wallShotMaxThick = 6
+local wallShotKeyEnabled = false
+local wallShotKeyName = "G"
+local wallShotKey = Enum.KeyCode.G
+local wallProbeParts = {}
 
-local QUEUE_POLL = 0.25
-local CLUSTER_DIST = 4
-local PAD_REFRESH = 2
-local WALK_SPEED = 26
-local RING_MODES = { "1v1", "2v2", "3v3", "4v4" }
-
-local function qlog(...)
-	print("[Knxy][Queue]", ...)
-end
-
-local function stopWalk()
-	pcall(function()
-		local h = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
-		local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-		if h and r then h:MoveTo(r.Position) end
-	end)
-end
-
--- noclip that lives only for the walk to the pad
-local function queueNoclipOn()
-	local char = plr.Character
-	if not char then return end
-	for _, p in ipairs(char:GetDescendants()) do
-		if p:IsA("BasePart") then
-			if queueClipSaved[p] == nil then queueClipSaved[p] = p.CanCollide end
-			p.CanCollide = false
-		end
-	end
-end
-
-local function queueNoclipOff()
-	local char = plr.Character
-	if char then
-		for _, p in ipairs(char:GetDescendants()) do
-			if p:IsA("BasePart") then
-				local v = queueClipSaved[p]
-				p.CanCollide = (v == nil) and true or v
-			end
-		end
-	end
-	queueClipSaved = {}
-end
-
-local function myPos()
-	local r = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-	return r and r.Position or nil
-end
-
-local function flatDist(a, b)
-	return math.sqrt((a.X - b.X) ^ 2 + (a.Z - b.Z) ^ 2)
-end
-
-local function lobbyRoot()
-	return Workspace:FindFirstChild("Lobby")
-end
-
-local function duelRingGroup()
-	local l = lobbyRoot()
-	local g = l and l:FindFirstChild("DuelRingsGroup", true)
-	if g then return g end
-	return Workspace:FindFirstChild("DuelRingsGroup", true)
-end
-
-local function ringModeOf(ring)
-	local n = ring.Name:lower()
-	for _, k in ipairs(RING_MODES) do
-		if n:find(k, 1, true) then return k end
-	end
-	return nil
-end
-
-local function ringCandidates()
-	local out, seen = {}, {}
-	local function add(r)
-		if r and not seen[r] then
-			seen[r] = true
-			table.insert(out, r)
-		end
-	end
-
-	local group = duelRingGroup()
-	if group then
-		for _, d in ipairs(group:GetChildren()) do
-			if d:IsA("Model") or d:IsA("Folder") then add(d) end
-		end
-	end
-
-	local l = lobbyRoot()
-	if l then
-		for _, d in ipairs(l:GetDescendants()) do
-			if (d:IsA("Model") or d:IsA("Folder")) and d.Name:lower():find("ring", 1, true) then
-				add(d)
-			end
-		end
-		for _, d in ipairs(l:GetChildren()) do
-			if d:IsA("Model") or d:IsA("Folder") then add(d) end
-		end
-	end
-	return out
-end
-
-local function ringInfo(ring)
-	if not ring then return nil end
-	local ok, cf, size = pcall(function() return ring:GetBoundingBox() end)
-	if ok and cf and size then
-		return { center = cf.Position, size = size }
-	end
-	local okP, pivot = pcall(function() return ring:GetPivot() end)
-	if okP and pivot then
-		return { center = pivot.Position, size = Vector3.new(30, 10, 30) }
-	end
-	return nil
-end
-
-local function nearestRingInfo(pos)
-	if not pos then return nil end
-	local best, bestD = nil, math.huge
-	for _, ring in ipairs(ringCandidates()) do
-		local info = ringInfo(ring)
-		if info and info.size.X <= 300 and info.size.Z <= 300 then
-			local d = (info.center - pos).Magnitude
-			if d < bestD then best, bestD = info, d end
-		end
-	end
-	return best
-end
-
--- pads: parts whose name says pad/stand/..., else flat plates. Scanned across
--- the workspace every couple of seconds and clustered, so it works even when
--- the rings are not where we expect them.
-local PAD_HINTS = { "pad", "stand", "queue", "spot", "wait", "circle" }
-
-local function namedPad(part)
-	local n = part.Name:lower()
-	for _, k in ipairs(PAD_HINTS) do
-		if n:find(k, 1, true) then return true end
-	end
-	return false
-end
-
-local function cluster(list)
-	local out = {}
-	for _, e in ipairs(list) do
-		local merged = false
-		for _, c in ipairs(out) do
-			if (c.pos - e.pos).Magnitude <= CLUSTER_DIST then
-				c.pos = (c.pos * c.n + e.pos) / (c.n + 1)
-				c.n += 1
-				merged = true
-				break
-			end
-		end
-		if not merged then
-			table.insert(out, { part = e.part, pos = e.pos, n = 1 })
-		end
-	end
-	return out
-end
-
-local padCache = {}
-local padCacheAt = 0
-
-local function rebuildPadCache()
-	local named, flat = {}, {}
-	local me = myPos()
-	local myY = me and me.Y or 0
-
-	for _, d in ipairs(Workspace:GetDescendants()) do
-		if d:IsA("BasePart") then
-			local s = d.Size
-			if s.X >= 3 and s.Z >= 3 and s.X <= 30 and s.Z <= 30 and s.Y <= 6 then
-				if namedPad(d) then
-					table.insert(named, { part = d, pos = d.Position })
-				elseif s.Y <= 2.5 and d.Transparency < 0.95
-					and math.abs(d.Position.Y - myY) <= 25 then
-					table.insert(flat, { part = d, pos = d.Position })
-				end
-			end
-		end
-	end
-
-	if #named < 2 and #flat > 0 then
-		-- flat fallback: keep plates that sit inside/near a ring, otherwise the
-		-- map floor would hand back random tiles
-		local rings = {}
-		for _, r in ipairs(ringCandidates()) do
-			local info = ringInfo(r)
-			if info and info.size.X <= 300 and info.size.Z <= 300 then
-				table.insert(rings, info)
-			end
-		end
-		if #rings > 0 then
-			local nearRing = {}
-			for _, pad in ipairs(flat) do
-				for _, info in ipairs(rings) do
-					if (pad.pos - info.center).Magnitude <= math.max(info.size.X, info.size.Z) * 0.5 + 20 then
-						table.insert(nearRing, pad)
-						break
-					end
-				end
-			end
-			if #nearRing >= 2 then flat = nearRing end
-		end
-	end
-
-	-- named pads win; flat plates are only the fallback
-	local list = (#named >= 2) and cluster(named) or cluster(flat)
-	padCache = list
-	qlog(("pad cache: %d named, %d flat -> %d pads"):format(#named, #flat, #list))
-end
-
-local function padsOnMap()
-	if os.clock() - padCacheAt >= PAD_REFRESH then
-		padCacheAt = os.clock()
-		pcall(rebuildPadCache)
-	end
-	return padCache
-end
-
-local function padRadius(pad)
-	local s = pad.part and pad.part.Size or Vector3.new(8, 1, 8)
-	return math.max(4, math.max(s.X, s.Z) * 0.55)
-end
-
-local function standingOn(pad, p)
-	local c = p.Character
-	local h = c and c:FindFirstChildOfClass("Humanoid")
-	local r = c and c:FindFirstChild("HumanoidRootPart")
-	if not (h and r and h.Health > 0) then return false end
-	if math.abs(r.Position.Y - pad.pos.Y) > 8 then return false end
-	return flatDist(r.Position, pad.pos) <= padRadius(pad)
-end
-
-local function padTakenByOther(pad)
+local function wallFilter()
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local exclude = {}
 	for _, p in ipairs(Players:GetPlayers()) do
-		if p ~= plr and standingOn(pad, p) then return true end
+		if p.Character then table.insert(exclude, p.Character) end
 	end
-	return false
+	for _, v in ipairs(wallProbeParts) do
+		if v.Parent then table.insert(exclude, v) end
+	end
+	params.FilterDescendantsInstances = exclude
+	return params
 end
 
--- the pad someone is standing on, and who it is
-local function enemyOnPad(pads)
-	local best, bestD = nil, math.huge
-	for _, pad in ipairs(pads) do
-		for _, p in ipairs(Players:GetPlayers()) do
-			if p ~= plr and standingOn(pad, p) then
-				local r = p.Character.HumanoidRootPart.Position
-				local d = (pad.pos - r).Magnitude
-				if d < bestD then
-					best, bestD = { pad = pad, enemy = p, enemyPos = r }, d
+local function wallInfo(fromPos, toPos)
+	local dir = toPos - fromPos
+	local total = dir.Magnitude
+	if total < 0.2 then return { blocked = false, thickness = 0 } end
+
+	local unit = dir.Unit
+	local params = wallFilter()
+	local hit = Workspace:Raycast(fromPos, dir, params)
+	if not hit then return { blocked = false, thickness = 0 } end
+
+	local th, probe, limit = 0, hit.Position, math.max(wallShotMaxThick, 1)
+	while th < limit do
+		local r2 = Workspace:Raycast(probe + unit * 0.05, unit * 0.4, params)
+		if not r2 then break end
+		probe = r2.Position
+		th += 0.4
+	end
+	return { blocked = true, thickness = th, hitPos = hit.Position, part = hit.Instance }
+end
+
+local function drawProbe(fromPos, toPos, blocked)
+	local a = Instance.new("Part")
+	a.Size = Vector3.new(0.1, 0.1, 0.1)
+	a.Transparency = 1
+	a.Anchored = true
+	a.CanCollide = false
+	a.CanQuery = false
+	a.CanTouch = false
+	a.CFrame = CFrame.lookAt(fromPos, toPos)
+	a.Parent = Workspace
+
+	local b = a:Clone()
+	b.CFrame = CFrame.new(toPos)
+	b.Parent = Workspace
+
+	local beam = Instance.new("Beam")
+	beam.Color = ColorSequence.new(blocked and Color3.fromRGB(255, 80, 80) or Color3.fromRGB(80, 255, 120))
+	beam.LightEmission = 1
+	beam.LightInfluence = 0
+	beam.Brightness = 4
+	beam.Width0 = 0.08
+	beam.Width1 = 0.08
+	beam.Attachment0 = Instance.new("Attachment", a)
+	beam.Attachment1 = Instance.new("Attachment", b)
+	beam.Parent = a
+
+	table.insert(wallProbeParts, a)
+	table.insert(wallProbeParts, b)
+
+	Debris:AddItem(a, 0.5)
+	Debris:AddItem(b, 0.5)
+
+	if #wallProbeParts > 120 then
+		local trimmed = table.move(wallProbeParts, 61, #wallProbeParts, 1, {})
+		wallProbeParts = trimmed
+	end
+end
+
+local function wallOrigins(basePos)
+	if wallShotOrigin == "camera" then
+		local cam = Workspace.CurrentCamera
+		return { cam and cam.CFrame.Position or basePos }
+	end
+	if wallShotOrigin == "high" then
+		return { basePos + Vector3.new(0, wallShotHigh, 0) }
+	end
+	if wallShotOrigin == "probe" then
+		local list = { basePos }
+		for _, off in ipairs({
+			Vector3.new(0, 2, 0),
+			Vector3.new(0, wallShotHigh, 0),
+			Vector3.new(0, -2, 0),
+		}) do
+			table.insert(list, basePos + off)
+		end
+		for i = 1, 8 do
+			local ang = (i / 8) * math.pi * 2
+			table.insert(list, basePos + Vector3.new(math.cos(ang) * 2.5, 0.5, math.sin(ang) * 2.5))
+		end
+		return list
+	end
+	return { basePos }
+end
+
+local function wallAimPoints(hrp)
+	local pts = { hrp.Position }
+	local s = wallShotSpread
+	if s > 0 then
+		local cf = hrp.CFrame
+		table.insert(pts, hrp.Position + Vector3.new(0, s, 0))
+		table.insert(pts, hrp.Position - Vector3.new(0, s * 0.6, 0))
+		table.insert(pts, hrp.Position + cf.RightVector * s)
+		table.insert(pts, hrp.Position - cf.RightVector * s)
+		table.insert(pts, hrp.Position + cf.LookVector * s)
+		table.insert(pts, hrp.Position - cf.LookVector * s)
+	end
+	return pts
+end
+
+local function wallShotAt(enemy)
+	local rem = getRemote()
+	if not rem or not plr:GetAttribute("Match") then return 0 end
+
+	local gun = getHeldGun()
+	if not gun and autoEquipEnabled then gun = autoEquipGun() end
+	if not gun then return 0 end
+
+	local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	if not myR then return 0 end
+	if not roundIsLive(myR) then return 0 end
+
+	local c = enemy.Character
+	local hrp = c and c:FindFirstChild("HumanoidRootPart")
+	local hum = c and c:FindFirstChildOfClass("Humanoid")
+	if not (hrp and hum and hum.Health > 0) then return 0 end
+
+	local pts = wallAimPoints(hrp)
+	local origins = wallOrigins(myR.Position)
+	local cands, anyBlocked = {}, false
+
+	for oi, o in ipairs(origins) do
+		for pi, pt in ipairs(pts) do
+			local info = wallInfo(o, pt)
+			if not info.blocked then
+				table.insert(cands, {
+					origin = o, point = pt, blocked = false,
+					score = (oi - 1) * 0.5 + (pi - 1) * 0.05,
+				})
+			elseif wallShotForce then
+				local th = info.thickness or 999
+				if wallShotMaxThick <= 0 or th <= wallShotMaxThick then
+					anyBlocked = true
+					table.insert(cands, {
+						origin = o, point = pt, blocked = true, thickness = th,
+						score = 50 + th + (oi - 1) * 0.5 + (pi - 1) * 0.05,
+					})
+					if wallShotDraw then pcall(drawProbe, o, info.hitPos or pt, true) end
 				end
 			end
 		end
 	end
-	return best
-end
 
--- pure: of the candidate pads, the one closest to 45 studs of the enemy's pad
--- but farthest from the enemy himself (i.e. the other side)
-local function pickOpposite(cands, enemyPos, basePos)
-	local best, bestD = nil, -1
-	for _, pad in ipairs(cands) do
-		local dBase = (pad.pos - basePos).Magnitude
-		local dEnemy = (pad.pos - enemyPos).Magnitude
-		if dBase >= 5 and dBase <= 70 and dEnemy >= 6 then
-			if dEnemy > bestD then best, bestD = pad, dEnemy end
-		end
-	end
-	return best
-end
+	if #cands == 0 then return 0 end
+	if wallShotOnlyBlocked and not anyBlocked then return 0 end
+	table.sort(cands, function(a, b) return a.score < b.score end)
 
-local function nearestPad(list, pos)
-	if not pos then return list[1] end
-	local best, bestD = nil, math.huge
-	for _, pad in ipairs(list) do
-		local d = (pad.pos - pos).Magnitude
-		if d < bestD then best, bestD = pad, d end
-	end
-	return best
-end
+	local fired = 0
+	local maxShots = math.clamp(wallShotShots, 1, #cands)
 
-local function filterMode(pads)
-	if queueMode == "Auto" then return pads end
+	for i = 1, maxShots do
+		local h = c:FindFirstChildOfClass("Humanoid")
+		if not h or h.Health <= 0 then break end
+		if not ALIVE then break end
 
-	local want = queueMode:lower()
-	local info = nil
-	for _, ring in ipairs(ringCandidates()) do
-		if ringModeOf(ring) == want then
-			info = ringInfo(ring)
-			if info then break end
-		end
-	end
-	if not info then return pads end
-
-	local kept = {}
-	local reach = math.max(info.size.X, info.size.Z) * 0.5 + 30
-	for _, pad in ipairs(pads) do
-		if (pad.pos - info.center).Magnitude <= reach then table.insert(kept, pad) end
-	end
-	return (#kept >= 2) and kept or pads
-end
-
--- step the root straight at the pad; no MoveTo, so it cannot stall or wander
-local function walkToPad(target, timeout)
-	local t0 = os.clock()
-	local arrived = false
-	local wantY = target.pos.Y + 2.5
-
-	queueNoclipOn()
-
-	while ALIVE and autoQueue and os.clock() - t0 < timeout do
-		local c = plr.Character
-		local h = c and c:FindFirstChildOfClass("Humanoid")
-		local r = c and c:FindFirstChild("HumanoidRootPart")
-		if not (h and r) or h.Health <= 0 then break end
-
-		local dx = target.pos.X - r.Position.X
-		local dz = target.pos.Z - r.Position.Z
-		local d = math.sqrt(dx * dx + dz * dz)
-		if d <= 2 then
-			arrived = true
-			break
+		local cand = cands[((i - 1) % #cands) + 1]
+		if verBalas then pcall(drawBullet, cand.origin, cand.point) end
+		if verSonido then
+			local s = gun:FindFirstChild("Fire")
+			if s and s:IsA("Sound") then s:Play() end
 		end
 
-		local step = math.min(d, WALK_SPEED * 0.03)
-		local nx = r.Position.X + (dx / d) * step
-		local nz = r.Position.Z + (dz / d) * step
+		rem:FireServer(cand.origin, cand.point, hrp, cand.point)
+		totalBalas += 1
+		ultimoKill += 1
+		fired += 1
 
-		local ny = r.Position.Y
-		local dy = wantY - ny
-		if math.abs(dy) > 3 then
-			ny = ny + math.clamp(dy, -0.8, 0.8)
-		end
-
-		local rot = r.CFrame - r.CFrame.Position
-		r.CFrame = CFrame.new(Vector3.new(nx, ny, nz)) * rot
-
-		task.wait(0.03)
+		if wallShotDelay >= 0.02 and i < maxShots then task.wait(wallShotDelay) end
 	end
 
-	queueNoclipOff()
-
-	if arrived then
-		pcall(function()
-			local h = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
-			if h then
-				h:MoveTo(Vector3.new(target.pos.X, target.pos.Y + 2.5, target.pos.Z))
-			end
-		end)
-	end
-
-	return arrived
+	if fired > 0 then kills += 1 end
+	return fired
 end
 
--- anyone waiting in the lobby (not in a match), nearest to me
-local function lobbyPlayer()
-	local me = myPos()
-	local best, bestD = nil, math.huge
-	for _, p in ipairs(Players:GetPlayers()) do
-		if p ~= plr then
-			local c = p.Character
-			local h = c and c:FindFirstChildOfClass("Humanoid")
-			local r = c and c:FindFirstChild("HumanoidRootPart")
-			if h and r and h.Health > 0 then
-				local m = p:GetAttribute("Match")
-				if m == nil or m == false or m == "" then
-					local d = me and (r.Position - me).Magnitude or 0
-					if d < bestD then
-						best, bestD = { enemy = p, pos = r.Position }, d
-					end
+local function wallTarget()
+	local e = getEnemigos()
+	if #e == 0 then return nil end
+
+	local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	if not myR then return nil end
+
+	local pool = {}
+	for _, p in ipairs(e) do
+		if not wallShotTeamCheck or not isTeammate(p) then
+			local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				local blocked = not hasLineOfSight(myR.Position, hrp.Position)
+				if not wallShotOnlyBlocked or blocked then
+					table.insert(pool, { p = p, blocked = blocked, d = (hrp.Position - myR.Position).Magnitude })
 				end
 			end
 		end
 	end
-	return best
-end
+	if #pool == 0 then return nil end
 
--- point on the opposite side of the ring centre from pos
-local function mirrorSpot(pos)
-	local info = nearestRingInfo(pos)
-	if not info then return nil end
-	local dir = pos - info.center
-	if dir.Magnitude < 1 then dir = Vector3.new(1, 0, 0) end
-	return info.center - dir.Unit * math.max(10, dir.Magnitude)
-end
-
-local function queueTick()
-	if matchLive() then
-		queueStatus = "in a match"
-		return 1
-	end
-
-	local pads = filterMode(padsOnMap())
-
-	-- already standing on one -> queued
-	for _, pad in ipairs(pads) do
-		if standingOn(pad, plr) then
-			queueStatus = "standing on " .. pad.part.Name
-			return 1
-		end
-	end
-
-	local target, why
-	local taken = enemyOnPad(pads)
-
-	if taken then
-		local partner = pickOpposite(pads, taken.enemyPos, taken.pad.pos)
-		if partner then
-			target = partner
-			why = "the pad opposite " .. taken.enemy.Name
-		else
-			-- pads not detected under them: mirror across the ring centre
-			local spot = mirrorSpot(taken.enemyPos)
-			if spot then
-				target = { part = taken.pad.part, pos = spot }
-				why = "the other side of the ring"
-			end
-		end
-	end
-
-	if not target and #pads > 0 then
-		local free = {}
-		for _, pad in ipairs(pads) do
-			if not padTakenByOther(pad) then table.insert(free, pad) end
-		end
-		target = nearestPad(free, myPos()) or nearestPad(pads, myPos())
-		why = "the nearest free pad"
-	end
-
-	if not target then
-		-- nothing pad-like at all: still walk opposite the other player
-		local other = lobbyPlayer()
-		if other then
-			local spot = mirrorSpot(other.pos)
-			if spot then
-				target = { part = nil, pos = spot }
-				why = "the other side of " .. other.enemy.Name
-			end
-		end
-	end
-
-	if not target then
-		queueStatus = (#pads == 0) and "no pads found" or "no pad to stand on"
-		return 1.5
-	end
-
-	queueStatus = "walking to " .. why
-	if walkToPad(target, 15) then
-		queueStatus = "queued — staying " .. queueStay .. "s"
-		task.wait(queueStay)
-		return 1
-	end
-	queueStatus = "retrying"
-	return QUEUE_POLL
-end
-
-local function startAutoQueue()
-	queueGen += 1
-	local gen = queueGen
-	qlog("started (" .. queueMode .. ")")
-	task.spawn(function()
-		while ALIVE and autoQueue and queueGen == gen do
-			local ok, waitTime = pcall(queueTick)
-			if not ok then
-				queueStatus = "error: " .. tostring(waitTime)
-				waitTime = 1
-			end
-			if not autoQueue or queueGen ~= gen then break end
-			task.wait(math.max(0.1, tonumber(waitTime) or QUEUE_POLL))
-		end
+	table.sort(pool, function(a, b)
+		if a.blocked ~= b.blocked then return a.blocked end
+		return a.d < b.d
 	end)
+	return pool
 end
-
-local queueTab = Window:Tab({ Title = "Auto Queue", Icon = "users" })
-
-queueTab:Section({ Title = "Auto Find Match" })
-
-queueTab:Toggle({
-	Title = "Auto Find Match",
-	Value = false,
-	Callback = function(v)
-		autoQueue = v
-		if v then
-			startAutoQueue()
-		else
-			queueGen += 1
-			stopWalk()
-			pcall(queueNoclipOff)
-			queueStatus = "off"
-			qlog("stopped")
-		end
-	end,
-})
-
-queueTab:Dropdown({
-	Title = "Ring",
-	Value = "Auto",
-	Values = { "Auto", "1v1", "2v2", "3v3", "4v4" },
-	Callback = function(v)
-		queueMode = v
-		qlog("ring set to " .. tostring(v))
-	end,
-})
-
-queueTab:Slider({
-	Title = "Stays on Pad (seconds)",
-	Value = { Min = 1, Max = 30, Default = 5, Increment = 1 },
-	Callback = function(v) queueStay = tonumber(v) or 5 end,
-})
-
-queueTab:Section({ Title = "Manual" })
-
-queueTab:Button({
-	Title = "Queue Once",
-	Callback = function()
-		if autoQueue then return end
-		task.spawn(function()
-			autoQueue = true
-			local ok, waitTime = pcall(queueTick)
-			if not ok then queueStatus = "error: " .. tostring(waitTime) end
-			autoQueue = false
-		end)
-	end,
-})
-
-queueTab:Button({
-	Title = "Show Queue Pads Found",
-	Callback = function()
-		padCacheAt = 0
-		local pads = padsOnMap()
-		if #pads == 0 then
-			queueStatus = "no pads found"
-			qlog("no pad-like parts in Workspace")
-			return
-		end
-		local lines = {}
-		for i, pad in ipairs(pads) do
-			local s = pad.part and pad.part.Size or Vector3.new()
-			table.insert(lines, ("%d: %s %s size %.0fx%.0f"):format(
-				i, pad.part and pad.part.Name or "?", tostring(pad.pos), s.X, s.Z
-			))
-		end
-		queueStatus = lines[1]
-		qlog(table.concat(lines, " || "))
-	end,
-})
-
-queueTab:Section({ Title = "Status" })
-
-local queuePara = queueTab:Paragraph({
-	Title = "State",
-	Desc = "Off.",
-})
 
 task.spawn(function()
 	while ALIVE do
-		task.wait(0.25)
-		pcall(function()
-			if queuePara and queuePara.SetDesc then
-				queuePara:SetDesc((autoQueue and "Status: " or "Off. Last: ") .. queueStatus
-					.. "   |   " .. queueMode)
+		task.wait(0.15)
+		if wallEspMark then
+			local m = plr:GetAttribute("Match")
+			local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+			for _, p in ipairs(Players:GetPlayers()) do
+				local hrp = p ~= plr and myR and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+				if hrp and m and p:GetAttribute("Match") == m and not isTeammate(p) then
+					wallBlocked[p] = not hasLineOfSight(myR.Position, hrp.Position)
+				else
+					wallBlocked[p] = nil
+				end
 			end
-		end)
+		elseif next(wallBlocked) then
+			wallBlocked = {}
+		end
 	end
 end)
+
+task.spawn(function()
+	while ALIVE do
+		task.wait(wallShotOn and math.max(wallShotDelay, 0.05) or 0.2)
+		if wallShotOn and matchLive() then
+			local pool = wallTarget()
+			if pool and pool[1] then
+				pcall(wallShotAt, pool[1].p)
+			end
+		end
+	end
+end)
+
+track(UIS.InputBegan:Connect(function(input, gpe)
+	if gpe then return end
+	if wallShotKeyEnabled and input.KeyCode == wallShotKey then
+		task.spawn(function()
+			local pool = wallTarget()
+			if pool and pool[1] then pcall(wallShotAt, pool[1].p) end
+		end)
+	end
+end))
+
+local wallTab = Window:Tab({ Title = "Wallhack", Icon = "layers" })
+
+wallTab:Section({ Title = "Wall Shot" })
+
+wallTab:Toggle({
+	Title = "Auto Wall Shot",
+	Value = false,
+	Callback = function(v) wallShotOn = v end,
+})
+
+wallTab:Button({
+	Title = "Wall Shot (nearest)",
+	Callback = function()
+		task.spawn(function()
+			local pool = wallTarget()
+			if pool and pool[1] then pcall(wallShotAt, pool[1].p) end
+		end)
+	end,
+})
+
+wallTab:Button({
+	Title = "Wall Shot All",
+	Callback = function()
+		task.spawn(function()
+			local pool = wallTarget()
+			if not pool then return end
+			for _, entry in ipairs(pool) do
+				if not ALIVE then return end
+				pcall(wallShotAt, entry.p)
+				task.wait(wallShotDelay)
+			end
+		end)
+	end,
+})
+
+wallTab:Toggle({
+	Title = "Wall Shot Keybind",
+	Value = false,
+	Callback = function(v) wallShotKeyEnabled = v end,
+})
+
+wallTab:Keybind({
+	Title = "Wall Shot Key",
+	Value = wallShotKeyName,
+	Callback = function(v)
+		if typeof(v) == "EnumItem" then
+			wallShotKey = v
+			wallShotKeyName = v.Name
+		elseif type(v) == "string" then
+			wallShotKeyName = v
+			local ok, key = pcall(function() return Enum.KeyCode[v] end)
+			if ok and key then wallShotKey = key end
+		end
+	end,
+})
+
+wallTab:Section({ Title = "Shooting Origin" })
+
+wallTab:Dropdown({
+	Title = "Origin Mode",
+	Value = "Probe (best LOS point)",
+	Values = { "Character", "High (over head)", "Camera", "Probe (best LOS point)" },
+	Callback = function(v)
+		if v == "Camera" then
+			wallShotOrigin = "camera"
+		elseif v == "High (over head)" then
+			wallShotOrigin = "high"
+		elseif v == "Probe (best LOS point)" then
+			wallShotOrigin = "probe"
+		else
+			wallShotOrigin = "character"
+		end
+	end,
+})
+
+wallTab:Slider({
+	Title = "Over-head height",
+	Value = { Min = 1, Max = 12, Default = 4, Increment = 1 },
+	Callback = function(v) wallShotHigh = tonumber(v) or 4 end,
+})
+
+wallTab:Section({ Title = "Force Through Walls" })
+
+wallTab:Toggle({
+	Title = "Force Through Walls",
+	Value = true,
+	Callback = function(v) wallShotForce = v end,
+})
+
+wallTab:Toggle({
+	Title = "Only If No Line Of Sight",
+	Value = true,
+	Callback = function(v) wallShotOnlyBlocked = v end,
+})
+
+wallTab:Slider({
+	Title = "Max Wall Thickness (0 = off)",
+	Value = { Min = 0, Max = 20, Default = 6, Increment = 1 },
+	Callback = function(v) wallShotMaxThick = tonumber(v) or 6 end,
+})
+
+wallTab:Section({ Title = "Spread" })
+
+wallTab:Slider({
+	Title = "Aim Point Spread",
+	Value = { Min = 0, Max = 8, Default = 2.5, Increment = 0.5 },
+	Callback = function(v) wallShotSpread = tonumber(v) or 0 end,
+})
+
+wallTab:Slider({
+	Title = "Shots Per Target",
+	Value = { Min = 1, Max = 8, Default = 3, Increment = 1 },
+	Callback = function(v) wallShotShots = math.floor(tonumber(v) or 1) end,
+})
+
+wallTab:Slider({
+	Title = "Shot Delay",
+	Value = { Min = 0, Max = 0.5, Default = 0.08, Increment = 0.01 },
+	Callback = function(v) wallShotDelay = tonumber(v) or 0.08 end,
+})
+
+wallTab:Section({ Title = "Filters" })
+
+wallTab:Toggle({
+	Title = "Team Check",
+	Value = true,
+	Callback = function(v) wallShotTeamCheck = v end,
+})
+
+wallTab:Section({ Title = "Visuals" })
+
+wallTab:Toggle({
+	Title = "Draw Probe Lines",
+	Value = true,
+	Callback = function(v) wallShotDraw = v end,
+})
+
+wallTab:Toggle({
+	Title = "Mark Blocked Enemies on ESP",
+	Value = true,
+	Callback = function(v)
+		wallEspMark = v
+		if not v then wallBlocked = {} end
+	end,
+})
+
+wallTab:Colorpicker({
+	Title = "Blocked Color",
+	Default = Color3.fromRGB(120, 255, 120),
+	Callback = function(c) wallBlockedColor = c end,
+})
+
+wallTab:Section({ Title = "Info" })
+
+wallTab:Paragraph({
+	Title = "How it works",
+	Desc = "Fires from the best available origin, sweeping several points across the hitbox, thinnest wall first. Pair it with Hitbox size 13-20. Use origin 'Probe' for corners and 'High' for low cover.",
+})
+
+wallTab:Paragraph({
+	Title = "Limits",
+	Desc = "The server still raycasts. Very thick geometry, glass/detail parts and server-side validation can eat shots — probe lines (red = blocked) show you why.",
+})
 
 local miscTab = Window:Tab({ Title = "Misc", Icon = "wrench" })
 
@@ -2533,15 +2355,22 @@ getgenv().Knxy_Unload = function()
 	autoShot = false
 	killAura = false
 	autoTradeAll = false
-	autoQueue = false
-	queueGen += 1
-	pcall(stopWalk)
-	pcall(queueNoclipOff)
+	wallShotOn = false
+	wallShotKeyEnabled = false
+	wallEspMark = false
+	wallBlocked = {}
 
 	for _, c in ipairs(CONNS) do
 		pcall(function() c:Disconnect() end)
 	end
 	CONNS = {}
+
+	pcall(function()
+		for _, v in ipairs(wallProbeParts) do
+			if v.Parent then v:Destroy() end
+		end
+		wallProbeParts = {}
+	end)
 
 	pcall(function() clearAllEsp() end)
 	pcall(function() espGui:Destroy() end)

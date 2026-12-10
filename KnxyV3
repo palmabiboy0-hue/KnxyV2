@@ -1277,7 +1277,7 @@ local hopPara = nil
 
 local PAD_KEYWORDS = { "pad", "queue", "plate", "podium", "platform", "circle", "ready", "slot", "spawn" }
 local CLUSTER_JOIN = 14
-local ARRIVE_DIST = 1.2
+local ARRIVE_DIST = 3.5
 local WALK_TIMEOUT = 25
 local ERROR_COOLDOWN = 0.2
 local HOP_RETRY = 12
@@ -1304,66 +1304,25 @@ local function flatPos(v)
 	return Vector3.new(v.X, 0, v.Z)
 end
 
-local function isRingName(n)
-	return n:match("^DuelRing_") ~= nil
-end
-
-local function hasRings(inst)
-	for _, d in ipairs(inst:GetDescendants()) do
-		if isRingName(d.Name) then return true end
-	end
-	return false
-end
-
--- Both sides of the lobby: Lobby:GetChildren()[3] is the left wing, every other
--- child that actually holds rings is the right wing / variants.
-local duelGroupCache, duelGroupAt = {}, 0
-
-local function getDuelGroups()
-	if os.clock() - duelGroupAt < 1 then
-		local live = {}
-		for _, g in ipairs(duelGroupCache) do
-			if g and g.Parent then table.insert(live, g) end
-		end
-		if #live > 0 then return live end
-	end
-
+local function getDuelGroup()
 	local lobby = Workspace:FindFirstChild("Lobby")
-	if not lobby then
-		duelGroupCache, duelGroupAt = {}, os.clock()
-		return {}
-	end
-
-	local out, seen = {}, {}
-	local function add(g)
-		if g and not seen[g] then
-			seen[g] = true
-			table.insert(out, g)
-		end
-	end
-
-	local kids = lobby:GetChildren()
-	local left = kids[3]
-
-	add(left)
-	for _, g in ipairs(kids) do
-		if g ~= left and hasRings(g) then add(g) end
-	end
+	if not lobby then return nil end
 
 	local named = lobby:FindFirstChild("DuelRingsGroup", true)
-	if named then add(named) end
+	if named then return named end
 
-	local directRing = false
-	for _, d in ipairs(kids) do
-		if isRingName(d.Name) then
-			directRing = true
-			break
+	local kids = lobby:GetChildren()
+	local third = kids[3]
+	if third then
+		for _, d in ipairs(third:GetDescendants()) do
+			if d.Name:match("^DuelRing_") then return third end
 		end
 	end
-	if directRing then add(lobby) end
 
-	duelGroupCache, duelGroupAt = out, os.clock()
-	return out
+	for _, d in ipairs(kids) do
+		if d.Name:find("Ring") then return d end
+	end
+	return nil
 end
 
 local function ringMode(ring)
@@ -1378,23 +1337,12 @@ local function ringCapacity(ring)
 	return math.clamp(n, 1, 8)
 end
 
-local function ringsIn(group)
-	local out = {}
-	for _, d in ipairs(group:GetChildren()) do
-		if isRingName(d.Name) then table.insert(out, d) end
-	end
-	if #out == 0 then
-		for _, d in ipairs(group:GetDescendants()) do
-			if isRingName(d.Name) then table.insert(out, d) end
-		end
-	end
-	return out
-end
-
 local function collectRings()
+	local group = getDuelGroup()
 	local out = {}
-	for _, group in ipairs(getDuelGroups()) do
-		for _, d in ipairs(ringsIn(group)) do
+	if not group then return out end
+	for _, d in ipairs(group:GetChildren()) do
+		if d.Name:match("^DuelRing_") then
 			local mode = ringMode(d)
 			if mode and (queueMode == "Auto" or mode == queueMode) then
 				table.insert(out, d)
@@ -1588,14 +1536,13 @@ local function partnerHasPlayers(pads, pad)
 	return false
 end
 
--- selected match is a hard target: always walk to it, even if the pad is empty.
--- Auto mode only takes pads that already have somebody standing on them.
+-- selected match is a hard target: always walk to it, even if the pad is empty
 local function choosePad()
 	local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 	if not myR then return nil, "No character" end
 	local myFlat = flatPos(myR.Position)
 
-	if #getDuelGroups() == 0 then return nil, "Lobby rings not found" end
+	if not getDuelGroup() then return nil, "DuelRingsGroup not found" end
 
 	local pads = scanPads()
 	if #pads == 0 then
@@ -1613,8 +1560,11 @@ local function choosePad()
 	end
 
 	if mine and not mine.full then
-		if forced or mine.occupants > 0 then
+		if forced then
 			return mine, "On pad — waiting for match (" .. mine.mode .. ")"
+		end
+		if mine.occupants > 0 or partnerHasPlayers(pads, mine) then
+			return mine, "On pad — waiting for match"
 		end
 		return mine, "On pad — waiting for partner"
 	end
@@ -1622,14 +1572,13 @@ local function choosePad()
 	local best, bestScore = nil, math.huge
 	for _, pd in ipairs(pads) do
 		if not pd.selfOn and not pd.full then
-			local take = forced
-			if not take and pd.occupants > 0 then take = true end
-			if not take and queueAnyway then take = true end
-
-			if take then
+			local paired = pd.occupants > 0 or partnerHasPlayers(pads, pd)
+			if forced or paired or queueAnyway then
 				local d = (pd.cl.flatPos - myFlat).Magnitude
 				local score = d
-				if not forced and pd.occupants == 0 then score += 500 end
+				if not forced and not paired then
+					score += 500
+				end
 				if score < bestScore then
 					best, bestScore = pd, score
 				end
@@ -1640,39 +1589,16 @@ local function choosePad()
 	if best then
 		if mine then
 			return best, "Pad full — switching (" .. best.mode .. ")"
-		elseif forced then
-			return best, "Walking to pad (" .. best.mode .. ")"
-		elseif best.occupants > 0 then
-			return best, "Joining player on pad (" .. best.mode .. ")"
 		end
-		return best, "Walking to empty pad (" .. best.mode .. ")"
+		return best, "Walking to pad (" .. best.mode .. ")"
 	end
 
 	if mine then return mine, "On pad — waiting" end
-	if not forced then return nil, "Nobody on a pad yet" end
 	return nil, "No free pad"
 end
 
-local function padSpot(cl, yOff)
-	return Vector3.new(cl.flatPos.X, cl.top + (yOff or 1), cl.flatPos.Z)
-end
-
--- nails the character dead center of the pad instead of stopping a few studs out
-local function settleOnPad(cl)
-	local ground = padSpot(cl, 1)
-	for _ = 1, 5 do
-		local char = plr.Character
-		local hrp = char and char:FindFirstChild("HumanoidRootPart")
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		if not (hrp and hum) then return end
-		hrp.CFrame = CFrame.new(padSpot(cl, 3))
-		hum:MoveTo(ground)
-		task.wait(0.12)
-	end
-end
-
 local function walkTo(pd)
-	local ground = padSpot(pd.cl, 1)
+	local spot = Vector3.new(pd.cl.flatPos.X, pd.cl.top + 1, pd.cl.flatPos.Z)
 	local started = os.clock()
 	local lastPos = nil
 	local lastMove = os.clock()
@@ -1687,30 +1613,27 @@ local function walkTo(pd)
 		if not (hum and hrp and hum.Health > 0) then return false, "no character" end
 
 		local dist = (flatPos(hrp.Position) - pd.cl.flatPos).Magnitude
-		if dist <= ARRIVE_DIST then
-			settleOnPad(pd.cl)
-			return true, "arrived"
-		end
+		if dist <= ARRIVE_DIST then return true, "arrived" end
 
 		if dist > 6 and (#padOccupants(pd.cl) + 1) > pd.cap then return false, "pad filled" end
 
 		if queueNoclip then applyNoclip() end
 		hum.WalkSpeed = queueSpeed
-		hum:MoveTo(ground)
+		hum:MoveTo(spot)
 
-		task.wait(0.15)
+		task.wait(0.2)
 
 		hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 		if not hrp then return false, "died" end
 
 		local cur = flatPos(hrp.Position)
-		if not lastPos or (cur - lastPos).Magnitude > 0.4 then
+		if not lastPos or (cur - lastPos).Magnitude > 0.5 then
 			lastPos = cur
 			lastMove = os.clock()
 		elseif queueTeleport and os.clock() - lastMove >= 1.2 and dist > 6 then
-			hrp.CFrame = CFrame.new(padSpot(pd.cl, 3))
+			hrp.CFrame = CFrame.new(spot + Vector3.new(0, 4, 0))
 			lastMove = os.clock()
-			task.wait(0.3)
+			task.wait(0.4)
 		end
 	end
 	return false, "stopped"
@@ -2547,7 +2470,7 @@ local elQueueTeleport = queueTab:Toggle({
 CFG.queueTeleport.el = elQueueTeleport
 
 local elQueueAnyway = queueTab:Toggle({
-	Title = "Auto Mode: Take Empty Pads Too",
+	Title = "Queue If Pads Empty (Auto mode)",
 	Value = false,
 	Callback = function(v) setCfg("queueAnyway", v) end,
 })
@@ -2602,7 +2525,7 @@ hopPara = queueTab:Paragraph({
 
 queueTab:Paragraph({
 	Title = "How it works",
-	Desc = "Both lobby wings are scanned (Lobby child #3 = left side, everything else holding rings = right side), so it picks the closest pad on either side. Auto mode only goes to pads where a player is already standing and not full; enable 'Take Empty Pads Too' to also grab empty ones. A mode like 2v2 is a hard target: it walks to that mode's pad immediately. Arrival snaps to the exact pad center.",
+	Desc = "A selected ring mode is a hard target: the queue walks straight to that mode's pad the moment it enables, no waiting for another player. If your pad fills it moves to the other pad of that ring. Walk speed defaults to 16, the game's normal speed.",
 })
 
 local miscTab = Window:Tab({ Title = "Misc", Icon = "wrench" })

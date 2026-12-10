@@ -861,11 +861,10 @@ end
 
 -- ===== WALLHACK ESP MARKING =====
 local wallBlockedColor = Color3.fromRGB(120, 255, 120)
-local wallEspMark = true
 local wallBlocked = {}
 
 local function espColorFor(p)
-	if wallEspMark and wallBlocked[p] then return wallBlockedColor end
+	if wallBlocked[p] then return wallBlockedColor end
 	return espColor
 end
 
@@ -1749,69 +1748,65 @@ espTab:Section({ Title = "Info" })
 
 espTab:Paragraph({
 	Title = "Note",
-	Desc = "ESP is fully client-side. Team Check hides teammates, Match Check activates ESP automatically when a match starts.",
+	Desc = "ESP is fully client-side. Team Check hides teammates, Match Check activates ESP automatically when a match starts. Enemies behind walls are painted green.",
 })
 
--- ===================== WALLHACK =====================
+-- ===================== WALLHACK ENGINE =====================
 local wallShotOn = false
-local wallShotForce = true
-local wallShotOnlyBlocked = true
 local wallShotTeamCheck = true
-local wallShotDraw = true
-local wallShotOrigin = "probe"
-local wallShotHigh = 4
 local wallShotSpread = 2.5
-local wallShotShots = 3
-local wallShotDelay = 0.08
-local wallShotMaxThick = 6
-local wallShotKeyEnabled = false
-local wallShotKeyName = "G"
-local wallShotKey = Enum.KeyCode.G
+local wallShotDelay = 0.12
+local wallShotMaxThick = 25
+local wallShotMaxAttempts = 5
+local wallShotDraw = true
 local wallProbeParts = {}
+local wallUI = {}
+local cachedRemote
 
--- ===== MANUAL WALL SHOT =====
 local manualWallOn = false
 local manualWallHold = false
 local manualWallHeld = false
 local manualWallBusy = false
-local manualWallFallback = true
-local manualWallKeyName = "H"
 local manualWallKey = Enum.KeyCode.H
+local manualWallKeyName = "H"
 local manualWallMouse = "None"
 local manualWallFov = 250
+local manualWallShots = 3
 local manualWallShowFov = true
-local manualWallMaxThick = 25
-local manualWallShots = 2
-local manualWallRate = 0.2
-local manualMarker = nil
-local fovCircle = nil
+local manualMarker, fovCircle
 
-local function ensureManualOverlay()
-	if manualMarker and manualMarker.Parent then return end
+local WALL_VERIFY = 0.13
+local lastReload = 0
 
-	manualMarker = Instance.new("Frame")
-	manualMarker.Name = "Knxy_ManualMark"
-	manualMarker.BackgroundTransparency = 1
-	manualMarker.BorderSizePixel = 2
-	manualMarker.BorderColor3 = Color3.fromRGB(255, 60, 60)
-	manualMarker.AnchorPoint = Vector2.new(0.5, 0.5)
-	manualMarker.Size = UDim2.fromOffset(46, 62)
-	manualMarker.ZIndex = 20
-	manualMarker.Visible = false
-	manualMarker.Parent = espGui
+local function setWallStatus(text)
+	if wallUI.status and wallUI.status.SetDesc then
+		pcall(function() wallUI.status:SetDesc(text) end)
+	end
+end
 
-	fovCircle = Instance.new("Frame")
-	fovCircle.Name = "Knxy_FovCircle"
-	fovCircle.BackgroundTransparency = 1
-	fovCircle.BorderSizePixel = 1
-	fovCircle.BorderColor3 = Color3.fromRGB(255, 255, 255)
-	fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
-	fovCircle.ZIndex = 19
-	fovCircle.Visible = false
-	local cr = Instance.new("UICorner")
-	cr.CornerRadius = UDim.new(1, 0)
-	cr.Parent = fovCircle
-	fovCircle.Parent = espGui
+local function wallRemote()
+	if cachedRemote and cachedRemote.Parent then return cachedRemote end
+	local r = getRemote()
+	if r then
+		cachedRemote = r
+		return r
+	end
+	local rem = RS:FindFirstChild("Remotes")
+	if rem then
+		for _, d in ipairs(rem:GetChildren()) do
+			if d:IsA("RemoteEvent") and d.Name:lower():find("shoot") then
+				cachedRemote = d
+				return d
+			end
+		end
+	end
+	for _, d in ipairs(RS:GetDescendants()) do
+		if d:IsA("RemoteEvent") and d.Name:lower():find("shoot") then
+			cachedRemote = d
+			return d
+		end
+	end
+	return nil
 end
 
 local function wallFilter()
@@ -1828,27 +1823,7 @@ local function wallFilter()
 	return params
 end
 
-local function wallInfo(fromPos, toPos, limit)
-	local dir = toPos - fromPos
-	local total = dir.Magnitude
-	if total < 0.2 then return { blocked = false, thickness = 0 } end
-
-	local unit = dir.Unit
-	local params = wallFilter()
-	local hit = Workspace:Raycast(fromPos, dir, params)
-	if not hit then return { blocked = false, thickness = 0 } end
-
-	local th, probe, cap = 0, hit.Position, math.max(limit or wallShotMaxThick, 1)
-	while th < cap do
-		local r2 = Workspace:Raycast(probe + unit * 0.05, unit * 0.4, params)
-		if not r2 then break end
-		probe = r2.Position
-		th += 0.4
-	end
-	return { blocked = true, thickness = th, hitPos = hit.Position, part = hit.Instance }
-end
-
-local function drawProbe(fromPos, toPos, blocked)
+local function drawProbe(fromPos, toPos)
 	local a = Instance.new("Part")
 	a.Size = Vector3.new(0.1, 0.1, 0.1)
 	a.Transparency = 1
@@ -1864,7 +1839,7 @@ local function drawProbe(fromPos, toPos, blocked)
 	b.Parent = Workspace
 
 	local beam = Instance.new("Beam")
-	beam.Color = ColorSequence.new(blocked and Color3.fromRGB(255, 80, 80) or Color3.fromRGB(80, 255, 120))
+	beam.Color = ColorSequence.new(Color3.fromRGB(255, 80, 80))
 	beam.LightEmission = 1
 	beam.LightInfluence = 0
 	beam.Brightness = 4
@@ -1877,139 +1852,265 @@ local function drawProbe(fromPos, toPos, blocked)
 	table.insert(wallProbeParts, a)
 	table.insert(wallProbeParts, b)
 
-	Debris:AddItem(a, 0.5)
-	Debris:AddItem(b, 0.5)
+	Debris:AddItem(a, 0.45)
+	Debris:AddItem(b, 0.45)
 
-	if #wallProbeParts > 120 then
-		local trimmed = table.move(wallProbeParts, 61, #wallProbeParts, 1, {})
-		wallProbeParts = trimmed
+	if #wallProbeParts > 140 then
+		wallProbeParts = table.move(wallProbeParts, 71, #wallProbeParts, 1, {})
 	end
 end
 
-local function wallOrigins(basePos)
-	if wallShotOrigin == "camera" then
-		local cam = Workspace.CurrentCamera
-		return { cam and cam.CFrame.Position or basePos }
+-- returns blocked / thickness / clearance / continuity along the line
+local function wallMeasure(fromPos, aimPos)
+	local dir = aimPos - fromPos
+	local total = dir.Magnitude
+	if total < 0.6 then return { blocked = false, clearance = total, thickness = 0 } end
+
+	local unit = dir.Unit
+	local params = wallFilter()
+	local hit = Workspace:Raycast(fromPos, dir, params)
+	if not hit then return { blocked = false, clearance = total, thickness = 0 } end
+
+	local th, probe = 0, hit.Position
+	local cap = math.max(wallShotMaxThick, 1)
+	while th <= cap do
+		local r2 = Workspace:Raycast(probe + unit * 0.06, unit * 0.45, params)
+		if not r2 then break end
+		probe = r2.Position
+		th += 0.45
 	end
-	if wallShotOrigin == "high" then
-		return { basePos + Vector3.new(0, wallShotHigh, 0) }
-	end
-	if wallShotOrigin == "probe" then
-		local list = { basePos }
-		for _, off in ipairs({
-			Vector3.new(0, 2, 0),
-			Vector3.new(0, wallShotHigh, 0),
-			Vector3.new(0, -2, 0),
-		}) do
-			table.insert(list, basePos + off)
-		end
-		for i = 1, 8 do
-			local ang = (i / 8) * math.pi * 2
-			table.insert(list, basePos + Vector3.new(math.cos(ang) * 2.5, 0.5, math.sin(ang) * 2.5))
-		end
-		return list
-	end
-	return { basePos }
+
+	local exitPos = probe + unit * 0.06
+	local rest = Workspace:Raycast(exitPos, aimPos - exitPos, params)
+	local continuous = (rest == nil) or ((rest.Position - probe).Magnitude > 1.5)
+
+	return {
+		blocked = true,
+		thickness = th,
+		clearance = (hit.Position - fromPos).Magnitude,
+		hitPos = hit.Position,
+		continuous = continuous,
+	}
 end
 
-local function wallAimPoints(hrp, spread)
+-- origins sorted by how far they lean toward the target (reach around cover)
+local function wallOrigins(base, aimPos)
+	local list = {}
+	local function add(off, prio)
+		table.insert(list, { pos = base + off, prio = prio })
+	end
+	add(Vector3.new(0, 0, 0), 0)
+	add(Vector3.new(0, 1.4, 0), 1)
+	add(Vector3.new(0, 2.8, 0), 2)
+	add(Vector3.new(0, 4.2, 0), 3)
+	for i = 1, 6 do
+		local ang = (i / 6) * math.pi * 2
+		add(Vector3.new(math.cos(ang) * 3, 1.2, math.sin(ang) * 3), 4 + i * 0.01)
+	end
+
+	local aimUnit = (aimPos - base).Unit
+	table.sort(list, function(a, b)
+		local da = (a.pos - base).Unit:Dot(aimUnit)
+		local db = (b.pos - base).Unit:Dot(aimUnit)
+		if math.abs(da - db) > 0.02 then return da > db end
+		return a.prio < b.prio
+	end)
+	return list
+end
+
+local function wallAimPoints(c, hrp)
 	local pts = { hrp.Position }
-	local s = spread or wallShotSpread
+	local head = c:FindFirstChild("Head")
+	if head and head:IsA("BasePart") then table.insert(pts, head.Position) end
+
+	local s = wallShotSpread
 	if s > 0 then
 		local cf = hrp.CFrame
-		table.insert(pts, hrp.Position + Vector3.new(0, s, 0))
-		table.insert(pts, hrp.Position - Vector3.new(0, s * 0.6, 0))
-		table.insert(pts, hrp.Position + cf.RightVector * s)
-		table.insert(pts, hrp.Position - cf.RightVector * s)
-		table.insert(pts, hrp.Position + cf.LookVector * s)
-		table.insert(pts, hrp.Position - cf.LookVector * s)
+		for _, d in ipairs({ cf.XVector, -cf.XVector, cf.YVector * 0.8, -cf.YVector * 0.6, cf.ZVector, -cf.ZVector }) do
+			table.insert(pts, hrp.Position + d * s)
+		end
 	end
 	return pts
 end
 
-local function wallShotAt(enemy, opts)
-	opts = opts or {}
-
-	local rem = getRemote()
-	if not rem or not plr:GetAttribute("Match") then return 0 end
-
-	local gun = getHeldGun()
-	if not gun and autoEquipEnabled then gun = autoEquipGun() end
-	if not gun then return 0 end
-
-	local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-	if not myR then return 0 end
-	if not roundIsLive(myR) then return 0 end
-
-	local c = enemy.Character
-	local hrp = c and c:FindFirstChild("HumanoidRootPart")
-	local hum = c and c:FindFirstChildOfClass("Humanoid")
-	if not (hrp and hum and hum.Health > 0) then return 0 end
-
-	local force = (opts.force ~= nil) and opts.force or wallShotForce
-	local maxThick = opts.maxThick or wallShotMaxThick
-	local shots = opts.shots or wallShotShots
-
-	local pts = wallAimPoints(hrp, opts.spread)
-	local origins = wallOrigins(myR.Position)
-	local cands, anyBlocked = {}, false
-
-	for oi, o in ipairs(origins) do
-		for pi, pt in ipairs(pts) do
-			local info = wallInfo(o, pt, maxThick)
+local function buildCandidates(myR, hrp, c)
+	local out = {}
+	for _, o in ipairs(wallOrigins(myR.Position, hrp.Position)) do
+		for idx, pt in ipairs(wallAimPoints(c, hrp)) do
+			local info = wallMeasure(o.pos, pt)
 			if not info.blocked then
-				table.insert(cands, {
-					origin = o, point = pt, blocked = false,
-					score = (oi - 1) * 0.5 + (pi - 1) * 0.05,
-				})
-			elseif force then
-				local th = info.thickness or 999
-				if maxThick <= 0 or th <= maxThick then
-					anyBlocked = true
-					table.insert(cands, {
-						origin = o, point = pt, blocked = true, thickness = th,
-						score = 50 + th + (oi - 1) * 0.5 + (pi - 1) * 0.05,
+				if info.clearance > 1 then
+					table.insert(out, {
+						origin = o.pos, point = pt, blocked = false,
+						score = o.prio + (idx - 1) * 0.05,
 					})
-					if wallShotDraw then pcall(drawProbe, o, info.hitPos or pt, true) end
 				end
+			elseif info.continuous and info.thickness <= wallShotMaxThick and info.clearance > 0.4 then
+				table.insert(out, {
+					origin = o.pos, point = pt, blocked = true, thickness = info.thickness,
+					hitPos = info.hitPos,
+					score = 20 + info.thickness + o.prio * 0.2 + (idx - 1) * 0.05,
+				})
 			end
 		end
 	end
 
-	if #cands == 0 then return 0 end
-	if not opts.ignoreLos then
-		if wallShotOnlyBlocked and not anyBlocked then return 0 end
-	end
-	table.sort(cands, function(a, b) return a.score < b.score end)
+	table.sort(out, function(a, b) return a.score < b.score end)
 
-	local fired = 0
-	local maxShots = math.clamp(shots, 1, #cands)
-
-	for i = 1, maxShots do
-		local h = c:FindFirstChildOfClass("Humanoid")
-		if not h or h.Health <= 0 then break end
-		if not ALIVE then break end
-
-		local cand = cands[((i - 1) % #cands) + 1]
-		if verBalas then pcall(drawBullet, cand.origin, cand.point) end
-		if verSonido then
-			local s = gun:FindFirstChild("Fire")
-			if s and s:IsA("Sound") then s:Play() end
+	local dedup = {}
+	for _, cand in ipairs(out) do
+		local dup = false
+		for _, kept in ipairs(dedup) do
+			if (kept.point - cand.point).Magnitude < 0.7 then
+				dup = true
+				break
+			end
 		end
-
-		rem:FireServer(cand.origin, cand.point, hrp, cand.point)
-		totalBalas += 1
-		ultimoKill += 1
-		fired += 1
-
-		if wallShotDelay >= 0.02 and i < maxShots then task.wait(wallShotDelay) end
+		if not dup then table.insert(dedup, cand) end
 	end
-
-	if fired > 0 then kills += 1 end
-	return fired
+	return dedup
 end
 
-local function wallTarget()
+local AMMO_NAMES = { "ammo", "mag", "clip", "bullets" }
+
+local function ammoNow(gun)
+	if not gun then return 1 end
+	for _, d in ipairs(gun:GetDescendants()) do
+		if d:IsA("IntValue") or d:IsA("NumberValue") then
+			local n = d.Name:lower()
+			for _, k in ipairs(AMMO_NAMES) do
+				if n == k or n:find(k) then
+					return math.floor(tonumber(d.Value) or 0)
+				end
+			end
+		end
+	end
+	for k, _ in pairs(gun:GetAttributes()) do
+		if k:lower():find("ammo") then return 1 end
+	end
+	return 1
+end
+
+local function ensureAmmo(gun)
+	if not gun then return false end
+	if ammoNow(gun) > 0 then return true end
+	if os.clock() - lastReload < 1.5 then return false end
+	lastReload = os.clock()
+
+	local fired = false
+	pcall(function()
+		local r = gun:FindFirstChild("Reload", true)
+		if r and r:IsA("RemoteEvent") then
+			r:FireServer()
+			fired = true
+		elseif r and r:IsA("RemoteFunction") then
+			r:InvokeServer()
+			fired = true
+		end
+	end)
+	if not fired then
+		pcall(function()
+			local rem = RS:FindFirstChild("Remotes")
+			local r = rem and (rem:FindFirstChild("Reload") or rem:FindFirstChild("ReloadGun"))
+			if r and r:IsA("RemoteEvent") then r:FireServer()
+			elseif r and r:IsA("RemoteFunction") then r:InvokeServer() end
+		end)
+	end
+
+	task.wait(0.9)
+	return ammoNow(gun) > 0
+end
+
+local function wallFire(origin, point, hrp, gun, rem)
+	if verBalas then pcall(drawBullet, origin, point) end
+	if verSonido then
+		local s = gun:FindFirstChild("Fire")
+		if s and s:IsA("Sound") then pcall(function() s:Play() end) end
+	end
+	rem:FireServer(origin, point, hrp, point)
+	totalBalas += 1
+end
+
+-- fire, verify damage, move to the next candidate only if it missed
+local function wallEngage(enemy, opts)
+	opts = opts or {}
+
+	if not matchLive() then
+		setWallStatus("Idle — not in a match")
+		return 0
+	end
+
+	local gun = getHeldGun()
+	if not gun and autoEquipEnabled then gun = autoEquipGun(1) end
+	if not gun then
+		setWallStatus("No gun equipped (auto equip failed)")
+		return 0
+	end
+
+	local rem = wallRemote()
+	if not rem then
+		setWallStatus("ShootGun remote not found")
+		return 0
+	end
+
+	local c = enemy.Character
+	local hrp = c and c:FindFirstChild("HumanoidRootPart")
+	local hum = c and c:FindFirstChildOfClass("Humanoid")
+	local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	if not (hrp and hum and hum.Health > 0 and myR) then
+		setWallStatus("Target invalid")
+		return 0
+	end
+	if not opts.manual and not roundIsLive(myR) then
+		setWallStatus("Round not live")
+		return 0
+	end
+	if not ensureAmmo(gun) then
+		setWallStatus("Out of ammo — reloading")
+		return 0
+	end
+
+	local cands = buildCandidates(myR, hrp, c)
+	if #cands == 0 then
+		setWallStatus("No line: wall too thick for " .. wallShotMaxThick .. " studs")
+		return 0
+	end
+
+	local want = math.clamp(opts.shots or 1, 1, math.min(#cands, wallShotMaxAttempts))
+	local hit = 0
+
+	for i = 1, want do
+		if not ALIVE then break end
+		hum = c:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 then break end
+
+		local before = hum.Health
+		local cand = cands[i]
+		wallFire(cand.origin, cand.point, hrp, gun, rem)
+		task.wait(WALL_VERIFY)
+
+		hum = c:FindFirstChildOfClass("Humanoid")
+		local after = hum and hum.Health or 0
+		if before - after > 0 then
+			hit += 1
+			setWallStatus("Hit for " .. math.floor(before - after) .. " (attempt " .. i .. ")")
+			break
+		end
+
+		if wallShotDraw and cand.blocked then pcall(drawProbe, cand.origin, cand.hitPos or cand.point) end
+		if i < want then task.wait(wallShotDelay) end
+	end
+
+	if hit > 0 then
+		kills += 1
+		ultimoKill += 1
+	else
+		setWallStatus("Missed all " .. want .. " lines")
+	end
+	return hit
+end
+
+local function wallTargetList()
 	local e = getEnemigos()
 	if #e == 0 then return nil end
 
@@ -2021,19 +2122,13 @@ local function wallTarget()
 		if not wallShotTeamCheck or not isTeammate(p) then
 			local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
 			if hrp then
-				local blocked = not hasLineOfSight(myR.Position, hrp.Position)
-				if not wallShotOnlyBlocked or blocked then
-					table.insert(pool, { p = p, blocked = blocked, d = (hrp.Position - myR.Position).Magnitude })
-				end
+				table.insert(pool, { p = p, d = (hrp.Position - myR.Position).Magnitude })
 			end
 		end
 	end
 	if #pool == 0 then return nil end
 
-	table.sort(pool, function(a, b)
-		if a.blocked ~= b.blocked then return a.blocked end
-		return a.d < b.d
-	end)
+	table.sort(pool, function(a, b) return a.d < b.d end)
 	return pool
 end
 
@@ -2068,10 +2163,8 @@ end
 local function manualPickTarget()
 	local t = pickByCrosshair(manualWallFov)
 	if t then return t end
-	if manualWallFallback then
-		local pool = wallTarget()
-		if pool and pool[1] then return pool[1].p end
-	end
+	local pool = wallTargetList()
+	if pool and pool[1] then return pool[1].p end
 	return nil
 end
 
@@ -2081,30 +2174,26 @@ local function manualFireOnce()
 	local fired = 0
 	pcall(function()
 		local target = manualPickTarget()
-		if not target then return end
-		fired = wallShotAt(target, {
-			shots = manualWallShots,
-			maxThick = manualWallMaxThick,
-			force = true,
-			ignoreLos = true,
-		})
+		if not target then
+			setWallStatus("No target under crosshair")
+			return
+		end
+		fired = wallEngage(target, { manual = true, shots = manualWallShots })
 	end)
 	manualWallBusy = false
 	return fired
-end
-
-local function manualHoldLoop()
-	while ALIVE and manualWallOn and manualWallHold and manualWallHeld do
-		manualFireOnce()
-		task.wait(manualWallRate)
-	end
 end
 
 local function manualDown()
 	if not manualWallOn then return end
 	manualWallHeld = true
 	if manualWallHold then
-		task.spawn(manualHoldLoop)
+		task.spawn(function()
+			while ALIVE and manualWallOn and manualWallHold and manualWallHeld do
+				manualFireOnce()
+				task.wait(wallShotDelay)
+			end
+		end)
 	else
 		task.spawn(manualFireOnce)
 	end
@@ -2112,6 +2201,34 @@ end
 
 local function manualUp()
 	manualWallHeld = false
+end
+
+local function ensureManualOverlay()
+	if manualMarker and manualMarker.Parent then return end
+
+	manualMarker = Instance.new("Frame")
+	manualMarker.Name = "Knxy_ManualMark"
+	manualMarker.BackgroundTransparency = 1
+	manualMarker.BorderSizePixel = 2
+	manualMarker.BorderColor3 = Color3.fromRGB(255, 60, 60)
+	manualMarker.AnchorPoint = Vector2.new(0.5, 0.5)
+	manualMarker.Size = UDim2.fromOffset(46, 62)
+	manualMarker.ZIndex = 20
+	manualMarker.Visible = false
+	manualMarker.Parent = espGui
+
+	fovCircle = Instance.new("Frame")
+	fovCircle.Name = "Knxy_FovCircle"
+	fovCircle.BackgroundTransparency = 1
+	fovCircle.BorderSizePixel = 1
+	fovCircle.BorderColor3 = Color3.fromRGB(255, 255, 255)
+	fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+	fovCircle.ZIndex = 19
+	fovCircle.Visible = false
+	local cr = Instance.new("UICorner")
+	cr.CornerRadius = UDim.new(1, 0)
+	cr.Parent = fovCircle
+	fovCircle.Parent = espGui
 end
 
 task.spawn(function()
@@ -2151,30 +2268,33 @@ end)
 task.spawn(function()
 	while ALIVE do
 		task.wait(0.15)
-		if wallEspMark then
-			local m = plr:GetAttribute("Match")
-			local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
-			for _, p in ipairs(Players:GetPlayers()) do
-				local hrp = p ~= plr and myR and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
-				if hrp and m and p:GetAttribute("Match") == m and not isTeammate(p) then
-					wallBlocked[p] = not hasLineOfSight(myR.Position, hrp.Position)
-				else
-					wallBlocked[p] = nil
-				end
+		local m = plr:GetAttribute("Match")
+		local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+		for _, p in ipairs(Players:GetPlayers()) do
+			local hrp = p ~= plr and myR and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+			if hrp and m and p:GetAttribute("Match") == m and not isTeammate(p) then
+				wallBlocked[p] = not hasLineOfSight(myR.Position, hrp.Position)
+			else
+				wallBlocked[p] = nil
 			end
-		elseif next(wallBlocked) then
-			wallBlocked = {}
 		end
 	end
 end)
 
 task.spawn(function()
 	while ALIVE do
-		task.wait(wallShotOn and math.max(wallShotDelay, 0.05) or 0.2)
-		if wallShotOn and matchLive() then
-			local pool = wallTarget()
-			if pool and pool[1] then
-				pcall(wallShotAt, pool[1].p)
+		task.wait(wallShotOn and math.max(wallShotDelay, 0.05) or 0.25)
+		if wallShotOn and not manualWallBusy then
+			local pool = wallTargetList()
+			if pool then
+				local fired = 0
+				for _, entry in ipairs(pool) do
+					if not ALIVE then break end
+					fired = wallEngage(entry.p, { shots = 2 })
+					if fired > 0 then break end
+				end
+			else
+				setWallStatus("Auto on — no enemies in match")
 			end
 		end
 	end
@@ -2182,27 +2302,24 @@ end)
 
 track(UIS.InputBegan:Connect(function(input, gpe)
 	if gpe then return end
-	if wallShotKeyEnabled and input.KeyCode == wallShotKey then
-		task.spawn(function()
-			local pool = wallTarget()
-			if pool and pool[1] then pcall(wallShotAt, pool[1].p) end
-		end)
-	end
 	if not manualWallOn then return end
+
 	local isKey = input.KeyCode == manualWallKey
-	local isMouse = manualWallMouse ~= "None" and (
-		(manualWallMouse == "Left" and input.UserInputType == Enum.UserInputType.MouseButton1) or
-		(manualWallMouse == "Right" and input.UserInputType == Enum.UserInputType.MouseButton2)
-	)
-	if isKey or isMouse then manualDown() end
+	local isMouse = (manualWallMouse == "Left" and input.UserInputType == Enum.UserInputType.MouseButton1)
+		or (manualWallMouse == "Right" and input.UserInputType == Enum.UserInputType.MouseButton2)
+
+	if isKey or isMouse then
+		manualDown()
+	elseif input.KeyCode == Enum.KeyCode.R and manualWallOn then
+		local gun = getHeldGun()
+		if gun then task.spawn(function() ensureAmmo(gun) end) end
+	end
 end))
 
 track(UIS.InputEnded:Connect(function(input)
 	local isKey = input.KeyCode == manualWallKey
-	local isMouse = manualWallMouse ~= "None" and (
-		(manualWallMouse == "Left" and input.UserInputType == Enum.UserInputType.MouseButton1) or
-		(manualWallMouse == "Right" and input.UserInputType == Enum.UserInputType.MouseButton2)
-	)
+	local isMouse = (manualWallMouse == "Left" and input.UserInputType == Enum.UserInputType.MouseButton1)
+		or (manualWallMouse == "Right" and input.UserInputType == Enum.UserInputType.MouseButton2)
 	if isKey or isMouse then manualUp() end
 end))
 
@@ -2211,7 +2328,7 @@ local wallTab = Window:Tab({ Title = "Wallhack", Icon = "layers" })
 wallTab:Section({ Title = "Manual Wall Shot" })
 
 wallTab:Toggle({
-	Title = "Enable Manual Wall Shot",
+	Title = "Enable Manual",
 	Value = false,
 	Callback = function(v)
 		manualWallOn = v
@@ -2220,20 +2337,8 @@ wallTab:Toggle({
 	end,
 })
 
-wallTab:Toggle({
-	Title = "Hold To Auto Fire",
-	Value = false,
-	Callback = function(v) manualWallHold = v end,
-})
-
-wallTab:Toggle({
-	Title = "Fallback To Nearest",
-	Value = true,
-	Callback = function(v) manualWallFallback = v end,
-})
-
 wallTab:Keybind({
-	Title = "Manual Key",
+	Title = "Key",
 	Value = manualWallKeyName,
 	Callback = function(v)
 		if typeof(v) == "EnumItem" then
@@ -2254,45 +2359,28 @@ wallTab:Dropdown({
 	Callback = function(v) manualWallMouse = v end,
 })
 
+wallTab:Toggle({
+	Title = "Hold To Repeat",
+	Value = false,
+	Callback = function(v) manualWallHold = v end,
+})
+
 wallTab:Slider({
-	Title = "Crosshair FOV (px)",
+	Title = "FOV (px)",
 	Value = { Min = 60, Max = 600, Default = 250, Increment = 10 },
 	Callback = function(v) manualWallFov = tonumber(v) or 250 end,
 })
 
 wallTab:Slider({
 	Title = "Shots Per Press",
-	Value = { Min = 1, Max = 8, Default = 2, Increment = 1 },
+	Value = { Min = 1, Max = 8, Default = 3, Increment = 1 },
 	Callback = function(v) manualWallShots = math.floor(tonumber(v) or 1) end,
-})
-
-wallTab:Slider({
-	Title = "Hold Fire Rate",
-	Value = { Min = 0.05, Max = 1, Default = 0.2, Increment = 0.05 },
-	Callback = function(v) manualWallRate = tonumber(v) or 0.2 end,
-})
-
-wallTab:Slider({
-	Title = "Manual Wall Thickness",
-	Value = { Min = 1, Max = 60, Default = 25, Increment = 1 },
-	Callback = function(v) manualWallMaxThick = tonumber(v) or 25 end,
-})
-
-wallTab:Toggle({
-	Title = "Show FOV Circle",
-	Value = true,
-	Callback = function(v) manualWallShowFov = v end,
-})
-
-wallTab:Paragraph({
-	Title = "Note",
-	Desc = "Manual mode ignores the 'Only If No Line Of Sight' gate — it always fires through the wall at whoever is under your crosshair box. Falls back to the nearest enemy when nothing is in the FOV.",
 })
 
 wallTab:Section({ Title = "Auto Wall Shot" })
 
 wallTab:Toggle({
-	Title = "Auto Wall Shot",
+	Title = "Enable Auto",
 	Value = false,
 	Callback = function(v) wallShotOn = v end,
 })
@@ -2301,8 +2389,8 @@ wallTab:Button({
 	Title = "Wall Shot (nearest)",
 	Callback = function()
 		task.spawn(function()
-			local pool = wallTarget()
-			if pool and pool[1] then pcall(wallShotAt, pool[1].p) end
+			local pool = wallTargetList()
+			if pool and pool[1] then pcall(wallEngage, pool[1].p, { shots = manualWallShots }) end
 		end)
 	end,
 })
@@ -2311,104 +2399,42 @@ wallTab:Button({
 	Title = "Wall Shot All",
 	Callback = function()
 		task.spawn(function()
-			local pool = wallTarget()
+			local pool = wallTargetList()
 			if not pool then return end
 			for _, entry in ipairs(pool) do
 				if not ALIVE then return end
-				pcall(wallShotAt, entry.p)
+				pcall(wallEngage, entry.p, { shots = 2 })
 				task.wait(wallShotDelay)
 			end
 		end)
 	end,
 })
 
-wallTab:Toggle({
-	Title = "Wall Shot Keybind",
-	Value = false,
-	Callback = function(v) wallShotKeyEnabled = v end,
-})
+wallTab:Section({ Title = "Settings" })
 
-wallTab:Keybind({
-	Title = "Wall Shot Key",
-	Value = wallShotKeyName,
-	Callback = function(v)
-		if typeof(v) == "EnumItem" then
-			wallShotKey = v
-			wallShotKeyName = v.Name
-		elseif type(v) == "string" then
-			wallShotKeyName = v
-			local ok, key = pcall(function() return Enum.KeyCode[v] end)
-			if ok and key then wallShotKey = key end
-		end
-	end,
-})
-
-wallTab:Section({ Title = "Shooting Origin" })
-
-wallTab:Dropdown({
-	Title = "Origin Mode",
-	Value = "Probe (best LOS point)",
-	Values = { "Character", "High (over head)", "Camera", "Probe (best LOS point)" },
-	Callback = function(v)
-		if v == "Camera" then
-			wallShotOrigin = "camera"
-		elseif v == "High (over head)" then
-			wallShotOrigin = "high"
-		elseif v == "Probe (best LOS point)" then
-			wallShotOrigin = "probe"
-		else
-			wallShotOrigin = "character"
-		end
-	end,
+wallTab:Slider({
+	Title = "Max Wall Thickness",
+	Value = { Min = 1, Max = 60, Default = 25, Increment = 1 },
+	Callback = function(v) wallShotMaxThick = tonumber(v) or 25 end,
 })
 
 wallTab:Slider({
-	Title = "Over-head height",
-	Value = { Min = 1, Max = 12, Default = 4, Increment = 1 },
-	Callback = function(v) wallShotHigh = tonumber(v) or 4 end,
-})
-
-wallTab:Section({ Title = "Force Through Walls" })
-
-wallTab:Toggle({
-	Title = "Force Through Walls",
-	Value = true,
-	Callback = function(v) wallShotForce = v end,
-})
-
-wallTab:Toggle({
-	Title = "Only If No Line Of Sight",
-	Value = true,
-	Callback = function(v) wallShotOnlyBlocked = v end,
-})
-
-wallTab:Slider({
-	Title = "Max Wall Thickness (0 = off)",
-	Value = { Min = 0, Max = 20, Default = 6, Increment = 1 },
-	Callback = function(v) wallShotMaxThick = tonumber(v) or 6 end,
-})
-
-wallTab:Section({ Title = "Spread" })
-
-wallTab:Slider({
-	Title = "Aim Point Spread",
+	Title = "Aim Spread",
 	Value = { Min = 0, Max = 8, Default = 2.5, Increment = 0.5 },
 	Callback = function(v) wallShotSpread = tonumber(v) or 0 end,
 })
 
 wallTab:Slider({
-	Title = "Shots Per Target",
-	Value = { Min = 1, Max = 8, Default = 3, Increment = 1 },
-	Callback = function(v) wallShotShots = math.floor(tonumber(v) or 1) end,
+	Title = "Attempt Spacing",
+	Value = { Min = 0.04, Max = 0.5, Default = 0.12, Increment = 0.02 },
+	Callback = function(v) wallShotDelay = tonumber(v) or 0.12 end,
 })
 
 wallTab:Slider({
-	Title = "Shot Delay",
-	Value = { Min = 0, Max = 0.5, Default = 0.08, Increment = 0.01 },
-	Callback = function(v) wallShotDelay = tonumber(v) or 0.08 end,
+	Title = "Max Attempts",
+	Value = { Min = 1, Max = 8, Default = 5, Increment = 1 },
+	Callback = function(v) wallShotMaxAttempts = math.floor(tonumber(v) or 1) end,
 })
-
-wallTab:Section({ Title = "Filters" })
 
 wallTab:Toggle({
 	Title = "Team Check",
@@ -2416,39 +2442,26 @@ wallTab:Toggle({
 	Callback = function(v) wallShotTeamCheck = v end,
 })
 
-wallTab:Section({ Title = "Visuals" })
+wallTab:Section({ Title = "Display" })
 
 wallTab:Toggle({
-	Title = "Draw Probe Lines",
+	Title = "Show FOV / Lock Box",
+	Value = true,
+	Callback = function(v)
+		manualWallShowFov = v
+		if manualMarker then manualMarker.Visible = false end
+	end,
+})
+
+wallTab:Toggle({
+	Title = "Draw Failed Lines",
 	Value = true,
 	Callback = function(v) wallShotDraw = v end,
 })
 
-wallTab:Toggle({
-	Title = "Mark Blocked Enemies on ESP",
-	Value = true,
-	Callback = function(v)
-		wallEspMark = v
-		if not v then wallBlocked = {} end
-	end,
-})
-
-wallTab:Colorpicker({
-	Title = "Blocked Color",
-	Default = Color3.fromRGB(120, 255, 120),
-	Callback = function(c) wallBlockedColor = c end,
-})
-
-wallTab:Section({ Title = "Info" })
-
-wallTab:Paragraph({
-	Title = "How it works",
-	Desc = "Fires from the best available origin, sweeping several points across the hitbox, thinnest wall first. Pair it with Hitbox size 13-20. Use origin 'Probe' for corners and 'High' for low cover.",
-})
-
-wallTab:Paragraph({
-	Title = "Limits",
-	Desc = "The server still raycasts. Very thick geometry, glass/detail parts and server-side validation can eat shots — probe lines (red = blocked) show you why.",
+wallUI.status = wallTab:Paragraph({
+	Title = "Status",
+	Desc = "Idle",
 })
 
 local miscTab = Window:Tab({ Title = "Misc", Icon = "wrench" })
@@ -2617,11 +2630,9 @@ getgenv().Knxy_Unload = function()
 	killAura = false
 	autoTradeAll = false
 	wallShotOn = false
-	wallShotKeyEnabled = false
-	wallEspMark = false
-	wallBlocked = {}
 	manualWallOn = false
 	manualWallHeld = false
+	wallBlocked = {}
 
 	for _, c in ipairs(CONNS) do
 		pcall(function() c:Disconnect() end)

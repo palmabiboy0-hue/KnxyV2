@@ -79,7 +79,7 @@ local function track(conn)
 	return conn
 end
 
-local autoKill = false
+local autoKill = true
 local autoEquipEnabled = true
 local autoShot = false
 local wallCheck = true

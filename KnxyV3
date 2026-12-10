@@ -1,3 +1,7 @@
+if not game:IsLoaded() then game.Loaded:Wait() end
+local Players = game:GetService("Players")
+local player = Players.LocalPlayer or Players.PlayerAdded:Wait()
+
 pcall(function()
 	if getgenv().Knxy_Unload then getgenv().Knxy_Unload() end
 end)
@@ -59,7 +63,6 @@ end
 
 getgenv().mvsd_loaded = true
 
-local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local CS = game:GetService("CollectionService")
 local TweenService = game:GetService("TweenService")
@@ -67,7 +70,7 @@ local Debris = game:GetService("Debris")
 local Lighting = game:GetService("Lighting")
 local UIS = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
-local plr = Players.LocalPlayer
+local plr = player
 
 local ALIVE = true
 local CONNS = {}
@@ -1729,22 +1732,35 @@ local queueShowPads = false
 local queueSpeed = 22
 local queueMode = "Auto"
 local queueWalking = false
+local queueWaiting = false
 local queueAnchorKey = nil
 local queueStatusTxt = "Idle"
 local queuePara = nil
 local padMarks = {}
+
+local queueAutoHop = false
+local queueHopTimeout = 20
+local queueHopping = false
+local hopPara = nil
 
 local PAD_KEYWORDS = { "pad", "queue", "plate", "podium", "platform", "circle", "ready", "slot", "spawn" }
 local CLUSTER_JOIN = 14
 local ARRIVE_DIST = 3.5
 local WALK_TIMEOUT = 25
 local RETRY_COOLDOWN = 1
+local HOP_RETRY = 12
 
 local function setQueueStatus(t)
 	if queueStatusTxt == t then return end
 	queueStatusTxt = t
 	if queuePara and queuePara.SetDesc then
 		pcall(function() queuePara:SetDesc(t) end)
+	end
+end
+
+local function setHopText(t)
+	if hopPara and hopPara.SetDesc then
+		pcall(function() hopPara:SetDesc(t or "—") end)
 	end
 end
 
@@ -1782,6 +1798,12 @@ local function ringMode(ring)
 	local a, b = ring.Name:match("(%d+)v(%d+)")
 	if not a or not b then return nil end
 	return a .. "v" .. b
+end
+
+local function ringCapacity(ring)
+	local a, b = ring.Name:match("(%d+)v(%d+)")
+	local n = math.max(tonumber(a) or 1, tonumber(b) or 1)
+	return math.clamp(n, 1, 8)
 end
 
 local function collectRings()
@@ -1916,7 +1938,8 @@ local function ringPads(ring)
 	return out
 end
 
-local function padOccupant(cl)
+local function padOccupants(cl)
+	local out = {}
 	for _, p in ipairs(Players:GetPlayers()) do
 		if p ~= plr then
 			local c = p.Character
@@ -1925,12 +1948,12 @@ local function padOccupant(cl)
 			if hrp and h and h.Health > 0 and c.Parent == Workspace then
 				local rel = hrp.Position - cl.center
 				if Vector2.new(rel.X, rel.Z).Magnitude <= cl.half + 2.5 and rel.Y >= -6 and rel.Y <= 10 then
-					return p
+					table.insert(out, p)
 				end
 			end
 		end
 	end
-	return nil
+	return out
 end
 
 local function scanPads()
@@ -1941,20 +1964,43 @@ local function scanPads()
 	local myR = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 
 	for _, ring in ipairs(rings) do
-		for _, cl in ipairs(ringPads(ring)) do
-			local occ = padOccupant(cl)
+		local cap = ringCapacity(ring)
+		local mode = ringMode(ring) or "?"
+		local pads = ringPads(ring)
+
+		for _, cl in ipairs(pads) do
+			local occ = padOccupants(cl)
 			local selfOn = false
 			if myR then
 				local rel = myR.Position - cl.center
 				selfOn = Vector2.new(rel.X, rel.Z).Magnitude <= cl.half + 3 and rel.Y >= -6 and rel.Y <= 12
 			end
+
+			local count = #occ + (selfOn and 1 or 0)
+
+			-- does the other pad of this ring already have someone?
+			local ringHasOther = false
+			for _, other in ipairs(pads) do
+				if other ~= cl then
+					local relO = other.center - cl.center
+					-- cheap: reuse occupancy scan only when needed below
+					ringHasOther = ringHasOther or relO
+					ringHasOther = true
+					break
+				end
+			end
+
 			table.insert(out, {
 				ring = ring,
-				mode = ringMode(ring) or "?",
+				mode = mode,
 				cl = cl,
-				occupied = (occ ~= nil) or selfOn,
-				by = occ,
+				cap = cap,
+				occupants = #occ,
+				count = count,
+				occupied = count > 0,
+				full = count >= cap,
 				selfOn = selfOn,
+				by = occ[1],
 			})
 		end
 	end
@@ -1964,6 +2010,15 @@ local function scanPads()
 		return (a.cl.flatPos - myFlat).Magnitude < (b.cl.flatPos - myFlat).Magnitude
 	end)
 	return out
+end
+
+local function partnerHasPlayers(pads, pad)
+	for _, o in ipairs(pads) do
+		if o ~= pad and o.ring == pad.ring and o.occupants > 0 then
+			return true
+		end
+	end
+	return false
 end
 
 local function choosePad()
@@ -1986,30 +2041,46 @@ local function choosePad()
 		end
 	end
 
-	-- already on a pad whose partner is free: hold position
-	if mine then
-		for _, other in ipairs(pads) do
-			if other.ring == mine.ring and other ~= mine and not other.occupied then
-				return mine, "On pad — waiting for partner"
-			end
+	-- sitting on a pad that still has room: hold it
+	if mine and not mine.full then
+		if mine.occupants > 0 then
+			return mine, "On pad — waiting for match"
 		end
+		if partnerHasPlayers(pads, mine) then
+			return mine, "On pad — waiting for match"
+		end
+		return mine, "On pad — waiting for partner"
 	end
 
-	-- free pad in a ring that already has someone on the other pad
+	-- pad I'm on is full (or I'm not on one): look for a pad with room
 	local best, bestDist = nil, math.huge
 	for _, pd in ipairs(pads) do
-		if pd.occupied and pd ~= mine then
-			for _, other in ipairs(pads) do
-				if other.ring == pd.ring and other ~= pd and not other.occupied and not other.selfOn then
-					local d = (other.cl.flatPos - myFlat).Magnitude
-					if d < bestDist then
-						best, bestDist = other, d
-					end
+		if not pd.selfOn and not pd.full then
+			local usable = pd.occupants > 0 or partnerHasPlayers(pads, pd)
+			if usable then
+				local d = (pd.cl.flatPos - myFlat).Magnitude
+				if d < bestDist then
+					best, bestDist = pd, d
 				end
 			end
 		end
 	end
-	if best then return best, "Walking to free pad (" .. best.mode .. ")" end
+
+	if best then
+		if mine then
+			return best, "My pad is full — switching (" .. best.mode .. ")"
+		end
+		return best, "Walking to free pad (" .. best.mode .. ")"
+	end
+
+	-- my pad is full but the partner side of the same ring is what we want
+	if mine and mine.full then
+		for _, pd in ipairs(pads) do
+			if pd.ring == mine.ring and not pd.full and not pd.selfOn then
+				return pd, "Side full — other pad (" .. pd.mode .. ")"
+			end
+		end
+	end
 
 	if mine then return mine, "On pad — waiting" end
 
@@ -2048,6 +2119,12 @@ local function walkTo(pd)
 		local dist = (flatPos(hrp.Position) - pd.cl.flatPos).Magnitude
 		if dist <= ARRIVE_DIST then return true, "arrived" end
 
+		-- pad filled up while walking? let runOnce re-pick
+		if dist > 6 then
+			local now = #padOccupants(pd.cl)
+			if now + 1 > pd.cap then return false, "pad filled" end
+		end
+
 		if queueNoclip then applyNoclip() end
 		if queueSpeed > 0 then hum.WalkSpeed = queueSpeed end
 		hum:MoveTo(spot)
@@ -2083,6 +2160,7 @@ local function finishWalk()
 end
 
 local function runOnce()
+	queueWaiting = false
 	if matchLive() then return end
 
 	local char = plr.Character
@@ -2095,6 +2173,7 @@ local function runOnce()
 	if not target then return end
 
 	if target.selfOn then
+		queueWaiting = true
 		finishWalk()
 		return
 	end
@@ -2109,10 +2188,28 @@ local function runOnce()
 	if not queueOn then
 		setQueueStatus("Stopped")
 	elseif arrived then
-		setQueueStatus("On pad — waiting")
+		queueWaiting = true
+		setQueueStatus("On pad — waiting for match")
 	else
 		setQueueStatus("Retrying…")
 	end
+end
+
+local function hopForQueue()
+	if queueHopping then return end
+	queueHopping = true
+	setQueueStatus("No match started — hopping")
+	task.spawn(function()
+		local ok = pcall(serverHopMostPlayers)
+		if not ok then
+			pcall(function()
+				local TeleportService = game:GetService("TeleportService")
+				TeleportService:Teleport(game.PlaceId, plr)
+			end)
+		end
+		task.wait(HOP_RETRY)
+		queueHopping = false
+	end)
 end
 
 local function clearPadMarks()
@@ -2144,7 +2241,13 @@ local function markPads()
 				padMarks[anchor] = ad
 			end
 			ad.Size = Vector3.new(pd.cl.half * 2, 5, pd.cl.half * 2)
-			ad.Color3 = pd.occupied and Color3.fromRGB(255, 90, 90) or Color3.fromRGB(90, 255, 130)
+			if pd.full then
+				ad.Color3 = Color3.fromRGB(255, 90, 90)
+			elseif pd.occupied then
+				ad.Color3 = Color3.fromRGB(255, 210, 90)
+			else
+				ad.Color3 = Color3.fromRGB(90, 255, 130)
+			end
 		end
 	end
 	for anchor, ad in pairs(padMarks) do
@@ -2160,19 +2263,46 @@ task.spawn(function()
 	while ALIVE do
 		task.wait(0.45)
 		if not queueOn then
+			queueWaiting = false
 			if queueWalking then finishWalk() end
 			markPads()
 		elseif matchLive() then
+			queueWaiting = false
 			if queueWalking then finishWalk() end
 			setQueueStatus("In match — standing by")
 			markPads()
-		elseif not queueWalking and os.clock() >= nextTry then
+		elseif not queueWalking and not queueHopping and os.clock() >= nextTry then
 			local ok, err = pcall(runOnce)
 			if not ok then
 				setQueueStatus("Error: " .. tostring(err))
 				nextTry = os.clock() + RETRY_COOLDOWN
 			end
 			markPads()
+		end
+	end
+end)
+
+-- hop when no match starts while parked on a pad
+task.spawn(function()
+	local since = nil
+	while ALIVE do
+		task.wait(1)
+		local armed = queueOn and queueAutoHop and queueWaiting and not queueWalking
+			and not queueHopping and not matchLive()
+
+		if armed then
+			since = since or os.clock()
+			local left = queueHopTimeout - (os.clock() - since)
+			if left <= 0 then
+				since = nil
+				setHopText("Hopping…")
+				hopForQueue()
+			else
+				setHopText("Hop in " .. math.ceil(left) .. "s")
+			end
+		else
+			since = nil
+			setHopText(nil)
 		end
 	end
 end)
@@ -2188,9 +2318,11 @@ queueTab:Toggle({
 		queueOn = v
 		if not v then
 			queueWalking = false
+			queueWaiting = false
 			queueAnchorKey = nil
 			if not noclip then restoreNoclip() end
 			setQueueStatus("Idle")
+			setHopText(nil)
 		end
 	end,
 })
@@ -2206,6 +2338,7 @@ queueTab:Button({
 	Title = "Stop Walking",
 	Callback = function()
 		queueWalking = false
+		queueWaiting = false
 		queueAnchorKey = nil
 		local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
 		local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
@@ -2254,6 +2387,23 @@ queueTab:Slider({
 	Callback = function(v) queueSpeed = tonumber(v) or 22 end,
 })
 
+queueTab:Section({ Title = "Server Hop" })
+
+queueTab:Toggle({
+	Title = "Hop If Match Never Starts",
+	Value = false,
+	Callback = function(v)
+		queueAutoHop = v
+		if not v then setHopText(nil) end
+	end,
+})
+
+queueTab:Slider({
+	Title = "Hop After (seconds)",
+	Value = { Min = 1, Max = 100, Default = 20, Increment = 1 },
+	Callback = function(v) queueHopTimeout = math.clamp(tonumber(v) or 20, 1, 100) end,
+})
+
 queueTab:Section({ Title = "Debug" })
 
 queueTab:Toggle({
@@ -2270,9 +2420,14 @@ queuePara = queueTab:Paragraph({
 	Desc = "Idle",
 })
 
+hopPara = queueTab:Paragraph({
+	Title = "Hop timer",
+	Desc = "—",
+})
+
 queueTab:Paragraph({
 	Title = "How it works",
-	Desc = "Reads DuelRing_1v1..4v4 under DuelRingsGroup directly, splits each ring into its two pads, and only walks to the free pad of a ring that already has a player on the other pad. It holds position (no jitter) once it is on the correct pad, aborts the walk the moment a match goes live, and stops retrying for 1s after a failure.",
+	Desc = "Each pad has a slot count from its ring name (2v2 = 2 per pad). If the pad you're on is full it moves you to the other pad of the same ring, then to another ring with a free slot. It only stops on a pad that can still accept you, holds there without jitter, and — with Hop If Match Never Starts on — server hops if no match begins in the chosen time.",
 })
 
 local miscTab = Window:Tab({ Title = "Misc", Icon = "wrench" })
@@ -2308,25 +2463,104 @@ miscTab:Dropdown({
 	end,
 })
 
+-- ===================== AUTO EXECUTE =====================
+local AUTOEXEC_DIR = "Knxy_AutoExec"
+local AUTOEXEC_FILE = AUTOEXEC_DIR .. "/mvsd_knxy.lua"
+local autoExecOn = true
+local autoExecPara = nil
+local autoExecArmed = false
+
+local function setAutoExecStatus(t)
+	if autoExecPara and autoExecPara.SetDesc then
+		pcall(function() autoExecPara:SetDesc(t) end)
+	end
+end
+
+local function fsApiOk()
+	return type(writefile) == "function" and type(readfile) == "function"
+		and type(isfile) == "function" and type(isfolder) == "function"
+		and type(makefolder) == "function"
+end
+
+local function currentSource()
+	local s = getgenv().mvsd_source
+	if type(s) == "string" and #s > 500 then return s end
+	local ok, f = pcall(function() return readfile(AUTOEXEC_FILE) end)
+	if ok and type(f) == "string" and #f > 500 then return f end
+	return nil
+end
+
+local function saveAutoExecFile()
+	if not fsApiOk() then return false, "executor has no file API" end
+	local src = currentSource()
+	if not src then return false, "source not captured yet" end
+	local ok = pcall(function()
+		if not isfolder(AUTOEXEC_DIR) then makefolder(AUTOEXEC_DIR) end
+		writefile(AUTOEXEC_FILE, src)
+	end)
+	if not ok then return false, "write failed" end
+	getgenv().mvsd_source = src
+	return true, "saved"
+end
+
+local function armAutoExec()
+	local qot = rawget(getgenv(), "queue_on_teleport") or queue_on_teleport
+	if type(qot) ~= "function" then return false end
+
+	local code = table.concat({
+		'pcall(function()',
+		'  task.wait(' .. tostring(autoExecDelay) .. ')',
+		'  if getgenv().mvsd_loaded then return end',
+		'  if not (isfile and isfile("' .. AUTOEXEC_FILE .. '")) then return end',
+		'  local f = loadstring(readfile("' .. AUTOEXEC_FILE .. '"))',
+		'  if f then f() end',
+		'end)',
+	}, "\n")
+
+	pcall(qot, code)
+	autoExecArmed = true
+	return true
+end
+
+local function reexecNow()
+	local ok, res = pcall(function() return readfile(AUTOEXEC_FILE) end)
+	if not ok or type(res) ~= "string" or #res < 500 then
+		return false, "file missing"
+	end
+	task.spawn(function()
+		if getgenv().Knxy_Unload then pcall(getgenv().Knxy_Unload) end
+		task.wait(0.4)
+		local f, err = loadstring(res)
+		if not f then warn("[Knxy] re-exec parse: " .. tostring(err)) return end
+		pcall(f)
+	end)
+	return true
+end
+
 miscTab:Section({ Title = "Auto Execute" })
 
 miscTab:Toggle({
 	Title = "Auto Execute (Survive Teleport)",
 	Value = true,
 	Callback = function(v)
+		autoExecOn = v
 		if v then
-			pcall(function()
-				if not writefile or not isfolder then return end
-				if SCRIPT_SOURCE == "" then return end
-				if not isfolder("Knxy_AutoExec") then makefolder("Knxy_AutoExec") end
-				writefile("Knxy_AutoExec/mvsd_knxy.lua", SCRIPT_SOURCE)
-			end)
+			local ok, err = saveAutoExecFile()
+			if not ok then
+				setAutoExecStatus("Not armed: " .. tostring(err))
+				return
+			end
+			if armAutoExec() then
+				setAutoExecStatus("Armed — re-executes after teleport")
+			else
+				setAutoExecStatus("Saved — executor has no queue_on_teleport")
+			end
 		else
 			pcall(function()
-				if isfile and isfile("Knxy_AutoExec/mvsd_knxy.lua") then
-					delfile("Knxy_AutoExec/mvsd_knxy.lua")
-				end
+				if fsApiOk() and isfile(AUTOEXEC_FILE) then delfile(AUTOEXEC_FILE) end
 			end)
+			autoExecArmed = false
+			setAutoExecStatus("Disabled")
 		end
 	end,
 })
@@ -2334,7 +2568,25 @@ miscTab:Toggle({
 miscTab:Slider({
 	Title = "Re-execute delay (seconds)",
 	Value = { Min = 1, Max = 10, Default = 3, Increment = 1 },
-	Callback = function(v) autoExecDelay = tonumber(v) or 3 end,
+	Callback = function(v)
+		autoExecDelay = tonumber(v) or 3
+		if autoExecArmed and autoExecOn then
+			if armAutoExec() then setAutoExecStatus("Armed — re-executes after teleport") end
+		end
+	end,
+})
+
+miscTab:Button({
+	Title = "Re-execute Now",
+	Callback = function()
+		local ok, err = reexecNow()
+		if not ok then setAutoExecStatus("Re-execute failed: " .. tostring(err)) end
+	end,
+})
+
+autoExecPara = miscTab:Paragraph({
+	Title = "Auto Execute status",
+	Desc = "Starting…",
 })
 
 miscTab:Section({ Title = "Anti AFK" })
@@ -2371,6 +2623,28 @@ miscTab:Colorpicker({
 		end)
 	end,
 })
+
+-- write/arm the auto execute file on load
+task.spawn(function()
+	task.wait(2)
+	if not ALIVE then return end
+	if not fsApiOk() then
+		setAutoExecStatus("Executor has no file API — disabled")
+		return
+	end
+	local ok, err = saveAutoExecFile()
+	if not ok then
+		setAutoExecStatus("Not saved: " .. tostring(err))
+		return
+	end
+	if autoExecOn and armAutoExec() then
+		setAutoExecStatus("Armed — re-executes after teleport")
+	elseif autoExecOn then
+		setAutoExecStatus("File saved — executor lacks queue_on_teleport, use its autoexec folder")
+	else
+		setAutoExecStatus("File saved (toggle off)")
+	end
+end)
 
 task.spawn(function()
 	while ALIVE do
@@ -2442,7 +2716,10 @@ getgenv().Knxy_Unload = function()
 	autoTradeAll = false
 	queueOn = false
 	queueWalking = false
+	queueWaiting = false
+	queueHopping = false
 	queueAnchorKey = nil
+	autoExecOn = false
 
 	for _, c in ipairs(CONNS) do
 		pcall(function() c:Disconnect() end)

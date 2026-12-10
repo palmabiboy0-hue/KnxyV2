@@ -1769,6 +1769,51 @@ local wallShotKeyName = "G"
 local wallShotKey = Enum.KeyCode.G
 local wallProbeParts = {}
 
+-- ===== MANUAL WALL SHOT =====
+local manualWallOn = false
+local manualWallHold = false
+local manualWallHeld = false
+local manualWallBusy = false
+local manualWallFallback = true
+local manualWallKeyName = "H"
+local manualWallKey = Enum.KeyCode.H
+local manualWallMouse = "None"
+local manualWallFov = 250
+local manualWallShowFov = true
+local manualWallMaxThick = 25
+local manualWallShots = 2
+local manualWallRate = 0.2
+local manualMarker = nil
+local fovCircle = nil
+
+local function ensureManualOverlay()
+	if manualMarker and manualMarker.Parent then return end
+
+	manualMarker = Instance.new("Frame")
+	manualMarker.Name = "Knxy_ManualMark"
+	manualMarker.BackgroundTransparency = 1
+	manualMarker.BorderSizePixel = 2
+	manualMarker.BorderColor3 = Color3.fromRGB(255, 60, 60)
+	manualMarker.AnchorPoint = Vector2.new(0.5, 0.5)
+	manualMarker.Size = UDim2.fromOffset(46, 62)
+	manualMarker.ZIndex = 20
+	manualMarker.Visible = false
+	manualMarker.Parent = espGui
+
+	fovCircle = Instance.new("Frame")
+	fovCircle.Name = "Knxy_FovCircle"
+	fovCircle.BackgroundTransparency = 1
+	fovCircle.BorderSizePixel = 1
+	fovCircle.BorderColor3 = Color3.fromRGB(255, 255, 255)
+	fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+	fovCircle.ZIndex = 19
+	fovCircle.Visible = false
+	local cr = Instance.new("UICorner")
+	cr.CornerRadius = UDim.new(1, 0)
+	cr.Parent = fovCircle
+	fovCircle.Parent = espGui
+end
+
 local function wallFilter()
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
@@ -1783,7 +1828,7 @@ local function wallFilter()
 	return params
 end
 
-local function wallInfo(fromPos, toPos)
+local function wallInfo(fromPos, toPos, limit)
 	local dir = toPos - fromPos
 	local total = dir.Magnitude
 	if total < 0.2 then return { blocked = false, thickness = 0 } end
@@ -1793,8 +1838,8 @@ local function wallInfo(fromPos, toPos)
 	local hit = Workspace:Raycast(fromPos, dir, params)
 	if not hit then return { blocked = false, thickness = 0 } end
 
-	local th, probe, limit = 0, hit.Position, math.max(wallShotMaxThick, 1)
-	while th < limit do
+	local th, probe, cap = 0, hit.Position, math.max(limit or wallShotMaxThick, 1)
+	while th < cap do
 		local r2 = Workspace:Raycast(probe + unit * 0.05, unit * 0.4, params)
 		if not r2 then break end
 		probe = r2.Position
@@ -1867,9 +1912,9 @@ local function wallOrigins(basePos)
 	return { basePos }
 end
 
-local function wallAimPoints(hrp)
+local function wallAimPoints(hrp, spread)
 	local pts = { hrp.Position }
-	local s = wallShotSpread
+	local s = spread or wallShotSpread
 	if s > 0 then
 		local cf = hrp.CFrame
 		table.insert(pts, hrp.Position + Vector3.new(0, s, 0))
@@ -1882,7 +1927,9 @@ local function wallAimPoints(hrp)
 	return pts
 end
 
-local function wallShotAt(enemy)
+local function wallShotAt(enemy, opts)
+	opts = opts or {}
+
 	local rem = getRemote()
 	if not rem or not plr:GetAttribute("Match") then return 0 end
 
@@ -1899,21 +1946,25 @@ local function wallShotAt(enemy)
 	local hum = c and c:FindFirstChildOfClass("Humanoid")
 	if not (hrp and hum and hum.Health > 0) then return 0 end
 
-	local pts = wallAimPoints(hrp)
+	local force = (opts.force ~= nil) and opts.force or wallShotForce
+	local maxThick = opts.maxThick or wallShotMaxThick
+	local shots = opts.shots or wallShotShots
+
+	local pts = wallAimPoints(hrp, opts.spread)
 	local origins = wallOrigins(myR.Position)
 	local cands, anyBlocked = {}, false
 
 	for oi, o in ipairs(origins) do
 		for pi, pt in ipairs(pts) do
-			local info = wallInfo(o, pt)
+			local info = wallInfo(o, pt, maxThick)
 			if not info.blocked then
 				table.insert(cands, {
 					origin = o, point = pt, blocked = false,
 					score = (oi - 1) * 0.5 + (pi - 1) * 0.05,
 				})
-			elseif wallShotForce then
+			elseif force then
 				local th = info.thickness or 999
-				if wallShotMaxThick <= 0 or th <= wallShotMaxThick then
+				if maxThick <= 0 or th <= maxThick then
 					anyBlocked = true
 					table.insert(cands, {
 						origin = o, point = pt, blocked = true, thickness = th,
@@ -1926,11 +1977,13 @@ local function wallShotAt(enemy)
 	end
 
 	if #cands == 0 then return 0 end
-	if wallShotOnlyBlocked and not anyBlocked then return 0 end
+	if not opts.ignoreLos then
+		if wallShotOnlyBlocked and not anyBlocked then return 0 end
+	end
 	table.sort(cands, function(a, b) return a.score < b.score end)
 
 	local fired = 0
-	local maxShots = math.clamp(wallShotShots, 1, #cands)
+	local maxShots = math.clamp(shots, 1, #cands)
 
 	for i = 1, maxShots do
 		local h = c:FindFirstChildOfClass("Humanoid")
@@ -1984,6 +2037,117 @@ local function wallTarget()
 	return pool
 end
 
+local function pickByCrosshair(fov)
+	local cam = Workspace.CurrentCamera
+	if not cam then return nil end
+	local m = plr:GetAttribute("Match")
+	if not m then return nil end
+
+	local center = cam.ViewportSize / 2
+	local best, bestDist = nil, math.huge
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= plr and p:GetAttribute("Match") == m and valido(p) then
+			if not wallShotTeamCheck or not isTeammate(p) then
+				local hrp = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+				if hrp then
+					local v, on = cam:WorldToViewportPoint(hrp.Position)
+					if on then
+						local d = (Vector2.new(v.X, v.Y) - center).Magnitude
+						if d <= fov and d < bestDist then
+							best, bestDist = p, d
+						end
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function manualPickTarget()
+	local t = pickByCrosshair(manualWallFov)
+	if t then return t end
+	if manualWallFallback then
+		local pool = wallTarget()
+		if pool and pool[1] then return pool[1].p end
+	end
+	return nil
+end
+
+local function manualFireOnce()
+	if not manualWallOn or manualWallBusy then return 0 end
+	manualWallBusy = true
+	local fired = 0
+	pcall(function()
+		local target = manualPickTarget()
+		if not target then return end
+		fired = wallShotAt(target, {
+			shots = manualWallShots,
+			maxThick = manualWallMaxThick,
+			force = true,
+			ignoreLos = true,
+		})
+	end)
+	manualWallBusy = false
+	return fired
+end
+
+local function manualHoldLoop()
+	while ALIVE and manualWallOn and manualWallHold and manualWallHeld do
+		manualFireOnce()
+		task.wait(manualWallRate)
+	end
+end
+
+local function manualDown()
+	if not manualWallOn then return end
+	manualWallHeld = true
+	if manualWallHold then
+		task.spawn(manualHoldLoop)
+	else
+		task.spawn(manualFireOnce)
+	end
+end
+
+local function manualUp()
+	manualWallHeld = false
+end
+
+task.spawn(function()
+	while ALIVE do
+		task.wait(0.05)
+		pcall(function()
+			if not manualWallOn then
+				if manualMarker then manualMarker.Visible = false end
+				if fovCircle then fovCircle.Visible = false end
+				return
+			end
+
+			ensureManualOverlay()
+			local cam = Workspace.CurrentCamera
+			if not cam then return end
+
+			local center = cam.ViewportSize / 2
+			fovCircle.Position = UDim2.fromOffset(center.X, center.Y)
+			fovCircle.Size = UDim2.fromOffset(manualWallFov * 2, manualWallFov * 2)
+			fovCircle.Visible = manualWallShowFov
+
+			local target = pickByCrosshair(manualWallFov)
+			local hrp = target and target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				local v, on = cam:WorldToViewportPoint(hrp.Position)
+				if on then
+					manualMarker.Position = UDim2.fromOffset(v.X, v.Y)
+					manualMarker.Visible = true
+					return
+				end
+			end
+			manualMarker.Visible = false
+		end)
+	end
+end)
+
 task.spawn(function()
 	while ALIVE do
 		task.wait(0.15)
@@ -2024,11 +2188,108 @@ track(UIS.InputBegan:Connect(function(input, gpe)
 			if pool and pool[1] then pcall(wallShotAt, pool[1].p) end
 		end)
 	end
+	if not manualWallOn then return end
+	local isKey = input.KeyCode == manualWallKey
+	local isMouse = manualWallMouse ~= "None" and (
+		(manualWallMouse == "Left" and input.UserInputType == Enum.UserInputType.MouseButton1) or
+		(manualWallMouse == "Right" and input.UserInputType == Enum.UserInputType.MouseButton2)
+	)
+	if isKey or isMouse then manualDown() end
+end))
+
+track(UIS.InputEnded:Connect(function(input)
+	local isKey = input.KeyCode == manualWallKey
+	local isMouse = manualWallMouse ~= "None" and (
+		(manualWallMouse == "Left" and input.UserInputType == Enum.UserInputType.MouseButton1) or
+		(manualWallMouse == "Right" and input.UserInputType == Enum.UserInputType.MouseButton2)
+	)
+	if isKey or isMouse then manualUp() end
 end))
 
 local wallTab = Window:Tab({ Title = "Wallhack", Icon = "layers" })
 
-wallTab:Section({ Title = "Wall Shot" })
+wallTab:Section({ Title = "Manual Wall Shot" })
+
+wallTab:Toggle({
+	Title = "Enable Manual Wall Shot",
+	Value = false,
+	Callback = function(v)
+		manualWallOn = v
+		manualWallHeld = false
+		if v then ensureManualOverlay() end
+	end,
+})
+
+wallTab:Toggle({
+	Title = "Hold To Auto Fire",
+	Value = false,
+	Callback = function(v) manualWallHold = v end,
+})
+
+wallTab:Toggle({
+	Title = "Fallback To Nearest",
+	Value = true,
+	Callback = function(v) manualWallFallback = v end,
+})
+
+wallTab:Keybind({
+	Title = "Manual Key",
+	Value = manualWallKeyName,
+	Callback = function(v)
+		if typeof(v) == "EnumItem" then
+			manualWallKey = v
+			manualWallKeyName = v.Name
+		elseif type(v) == "string" then
+			manualWallKeyName = v
+			local ok, key = pcall(function() return Enum.KeyCode[v] end)
+			if ok and key then manualWallKey = key end
+		end
+	end,
+})
+
+wallTab:Dropdown({
+	Title = "Mouse Button",
+	Value = "None",
+	Values = { "None", "Left", "Right" },
+	Callback = function(v) manualWallMouse = v end,
+})
+
+wallTab:Slider({
+	Title = "Crosshair FOV (px)",
+	Value = { Min = 60, Max = 600, Default = 250, Increment = 10 },
+	Callback = function(v) manualWallFov = tonumber(v) or 250 end,
+})
+
+wallTab:Slider({
+	Title = "Shots Per Press",
+	Value = { Min = 1, Max = 8, Default = 2, Increment = 1 },
+	Callback = function(v) manualWallShots = math.floor(tonumber(v) or 1) end,
+})
+
+wallTab:Slider({
+	Title = "Hold Fire Rate",
+	Value = { Min = 0.05, Max = 1, Default = 0.2, Increment = 0.05 },
+	Callback = function(v) manualWallRate = tonumber(v) or 0.2 end,
+})
+
+wallTab:Slider({
+	Title = "Manual Wall Thickness",
+	Value = { Min = 1, Max = 60, Default = 25, Increment = 1 },
+	Callback = function(v) manualWallMaxThick = tonumber(v) or 25 end,
+})
+
+wallTab:Toggle({
+	Title = "Show FOV Circle",
+	Value = true,
+	Callback = function(v) manualWallShowFov = v end,
+})
+
+wallTab:Paragraph({
+	Title = "Note",
+	Desc = "Manual mode ignores the 'Only If No Line Of Sight' gate — it always fires through the wall at whoever is under your crosshair box. Falls back to the nearest enemy when nothing is in the FOV.",
+})
+
+wallTab:Section({ Title = "Auto Wall Shot" })
 
 wallTab:Toggle({
 	Title = "Auto Wall Shot",
@@ -2359,6 +2620,8 @@ getgenv().Knxy_Unload = function()
 	wallShotKeyEnabled = false
 	wallEspMark = false
 	wallBlocked = {}
+	manualWallOn = false
+	manualWallHeld = false
 
 	for _, c in ipairs(CONNS) do
 		pcall(function() c:Disconnect() end)
@@ -2371,6 +2634,9 @@ getgenv().Knxy_Unload = function()
 		end
 		wallProbeParts = {}
 	end)
+
+	pcall(function() if manualMarker then manualMarker:Destroy() end end)
+	pcall(function() if fovCircle then fovCircle:Destroy() end end)
 
 	pcall(function() clearAllEsp() end)
 	pcall(function() espGui:Destroy() end)

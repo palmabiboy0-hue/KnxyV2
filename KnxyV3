@@ -1738,8 +1738,8 @@ local queueStatusTxt = "Idle"
 local queuePara = nil
 local padMarks = {}
 
-local queueAutoHop = false
-local queueHopTimeout = 20
+local queueAutoHop = true
+local queueHopTimeout = 30
 local queueHopping = false
 local hopPara = nil
 
